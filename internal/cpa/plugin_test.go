@@ -933,3 +933,20 @@ func TestBuiltDynamicLibraryExists(t *testing.T) {
 		t.Fatalf("expected built shared library > 1MB, got %d bytes", info.Size())
 	}
 }
+
+func TestStreamToolTextEarlyConfig(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"{}", false},
+		{"stream_tool_text_early: true", true},
+		{"options: {stream_tool_text_early: true}", true},
+		{"stream_tool_text_early: false\noptions: {stream_tool_text_early: true}", false},
+	} {
+		_, cfg, _, err := cpa.ParsePluginConfig([]byte(tc.raw))
+		if err != nil || cfg.StreamToolTextEarly != tc.want {
+			t.Errorf("ParsePluginConfig(%q) = %v, %v; want %v", tc.raw, cfg.StreamToolTextEarly, err, tc.want)
+		}
+	}
+}

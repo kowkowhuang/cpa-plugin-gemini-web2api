@@ -44,6 +44,8 @@ type Config struct {
 	NonstreamKeepalive bool
 	// FakeStream 为真时流式请求收齐完整结果后再按流式输出
 	FakeStream            bool
+	// StreamToolTextEarly skips the opening text hold for optional client tools.
+	StreamToolTextEarly   bool
 	LogLevel              string
 	LogFormat             string
 	RequestBodyLog        bool

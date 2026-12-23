@@ -273,6 +273,12 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Description: "Fake streaming: collect full response upstream before streaming events to client",
 				},
 				{
+					Name:        "stream_tool_text_early",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     false,
+					Description: "Stream opening text early for optional client tools while retaining tool call parsing",
+				},
+				{
 					Name:        "account_order",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "",

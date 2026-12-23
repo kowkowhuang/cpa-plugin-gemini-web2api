@@ -107,12 +107,13 @@ type streamProjection struct {
 func newStreamProjection(bridge ToolBridge, includeThought bool) *streamProjection {
 	disallowHostedTools := bridge.disallowsHostedTools()
 	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.WebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || disallowHostedTools || fakeStream.Load()
+	gateCalls := len(bridge.Definitions) > 0 && !holdAll
 	return &streamProjection{
 		bridge:         bridge,
 		bufferText:     len(bridge.Definitions) > 0 || holdAll,
 		bufferThought:  bridge.RequireImageGeneration || disallowHostedTools || fakeStream.Load(),
-		gateCalls:      len(bridge.Definitions) > 0 && !holdAll,
-		holdOpening:    len(bridge.Definitions) > 0 && !holdAll,
+		gateCalls:      gateCalls,
+		holdOpening:    gateCalls && (!streamToolTextEarly.Load() || bridge.requiresTool()),
 		includeThought: includeThought,
 	}
 }

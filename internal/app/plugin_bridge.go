@@ -134,7 +134,7 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 	pool.SetAccountOrder(cfg.AccountOrder)
 	pool.SetModelAccounts(cfg.ModelAccounts)
 	adapter.SetFirstEventHedge(parseFirstEventHedge(cfg))
-	adapter.SetResponseModes(cfg.NonstreamKeepalive, cfg.FakeStream)
+	adapter.SetResponseModes(cfg.NonstreamKeepalive, cfg.FakeStream, cfg.StreamToolTextEarly)
 	adapter.SetContinueSession(cfg.ContinueSession)
 	manager := accounts.New(runtimeCtx, pool, accounts.Settings{
 		InitTimeout:   cfg.InitTimeout,
@@ -223,7 +223,7 @@ func (rt *PluginRuntime) ApplyConfig(next config.Config, guestEnabled bool) {
 	rt.Pool.SetAccountOrder(next.AccountOrder)
 	rt.Pool.SetModelAccounts(next.ModelAccounts)
 	adapter.SetFirstEventHedge(parseFirstEventHedge(next))
-	adapter.SetResponseModes(next.NonstreamKeepalive, next.FakeStream)
+	adapter.SetResponseModes(next.NonstreamKeepalive, next.FakeStream, next.StreamToolTextEarly)
 	adapter.SetContinueSession(next.ContinueSession)
 	rt.Accounts.SetSettings(accounts.Settings{
 		InitTimeout:   next.InitTimeout,

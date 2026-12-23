@@ -132,6 +132,7 @@ plugins:
 | `routing_strategy` | `string` | `"round-robin"` | 多账号路由策略（`round-robin` 轮询 / `fill-first` 优先占满） |
 | `account_order` | `string` | `""` | `fill-first` 模式下逗号分隔的账号优先级顺序 |
 | `model_accounts` | `string` | `""` | 按模型限定可用账号（如 `gemini-4-carbon:acc1|acc2`） |
+| `stream_tool_text_early` | `bool` | `false` | 普通可选客户端工具请求立即流式发送正文开头，保留工具调用块识别和参数解析。启用后，已发送的工具不可用声明无法撤回重试。 |
 | `first_event_hedge` | `string` | `"auto"` | 首事件备用请求方式（`auto` / `off` / 毫秒或秒数如 `15s`） |
 | `first_event_hedge_models` | `string` | `"gemini-4-carbon,gemini-4-argon"` | 启用首事件备用请求的模型列表 |
 | `account_cooldown` | `string` | `"2m"` | 账号触发限流或异常后的默认冷却时长 |

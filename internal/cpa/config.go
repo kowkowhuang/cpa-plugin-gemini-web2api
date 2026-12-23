@@ -46,6 +46,7 @@ type PluginConfig struct {
 	AutoStart             *bool             `json:"auto_start" yaml:"auto_start"`
 	RouteUnprefixedModels *bool             `json:"route_unprefixed_models" yaml:"route_unprefixed_models"`
 	SyncAuthFiles         *bool             `json:"sync_auth_files" yaml:"sync_auth_files"`
+	StreamToolTextEarly   *bool             `json:"stream_tool_text_early" yaml:"stream_tool_text_early"`
 	FakeStream            *bool             `json:"fake_stream" yaml:"fake_stream"`
 	ModelPrefix           string            `json:"model_prefix" yaml:"model_prefix"`
 	Options               *PluginConfig     `json:"options,omitempty" yaml:"options,omitempty"`
@@ -145,6 +146,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.SyncAuthFiles == nil {
 				pcfg.SyncAuthFiles = opt.SyncAuthFiles
+			}
+			if pcfg.StreamToolTextEarly == nil {
+				pcfg.StreamToolTextEarly = opt.StreamToolTextEarly
 			}
 			if pcfg.FakeStream == nil {
 				pcfg.FakeStream = opt.FakeStream
@@ -281,6 +285,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		ContinueSession:       boolOrDefault(pcfg.ContinueSession, false),
 		NonstreamKeepalive:    true,
 		FakeStream:            boolOrDefault(pcfg.FakeStream, false),
+		StreamToolTextEarly:   boolOrDefault(pcfg.StreamToolTextEarly, false),
 		LogLevel:              logLevel,
 		RequestBodyLog:        boolOrDefault(pcfg.RequestBodyLog, false),
 		LogFile:               boolOrDefault(pcfg.LogFile, false),

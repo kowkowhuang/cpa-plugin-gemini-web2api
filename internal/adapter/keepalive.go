@@ -21,12 +21,13 @@ var (
 )
 
 // nonstreamKeepalive 与 fakeStream 是设置页的非流式保活与假流式开关
-var nonstreamKeepalive, fakeStream atomic.Bool
+var nonstreamKeepalive, fakeStream, streamToolTextEarly atomic.Bool
 
-// SetResponseModes 设置非流式保活与假流式开关
-func SetResponseModes(keepalive, fake bool) {
+// SetResponseModes configures keepalives, fake streaming and early tool text.
+func SetResponseModes(keepalive, fake, earlyToolText bool) {
 	nonstreamKeepalive.Store(keepalive)
 	fakeStream.Store(fake)
+	streamToolTextEarly.Store(earlyToolText)
 }
 
 // keepaliveWriter 串行化流式写入，静默超过 keepaliveInterval 时写入保活帧；held 期间的写入暂存在 buffer

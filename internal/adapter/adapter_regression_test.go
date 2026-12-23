@@ -113,3 +113,60 @@ func TestFakeStreamProjectionBuffersThoughtAndText(t *testing.T) {
 		t.Fatalf("expected fake_stream=true to buffer live thought/text deltas, got %+v", emitted)
 	}
 }
+
+func TestStreamToolTextEarlyPreservesToolCalls(t *testing.T) {
+	prev := streamToolTextEarly.Swap(false)
+	defer streamToolTextEarly.Store(prev)
+
+	bridge := ToolBridge{Definitions: []ToolDefinition{{
+		Name: "lookup",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"}}}`),
+	}}}
+	var output strings.Builder
+	emit := func(ev gemini.Event) error {
+		output.WriteString(ev.Delta)
+		return nil
+	}
+	project := func(p *streamProjection, delta string) {
+		t.Helper()
+		if err := p.project(gemini.Event{Kind: gemini.EventText, Delta: delta, Operation: gemini.SnapshotAppend}, emit); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const opening = "Looking up basil."
+	project(newStreamProjection(bridge, false), opening)
+	if output.Len() != 0 {
+		t.Fatalf("default opening was streamed: %q", output.String())
+	}
+
+	streamToolTextEarly.Store(true)
+	projection := newStreamProjection(bridge, false)
+	project(projection, opening+"\n[Ca")
+	if output.String() != opening {
+		t.Fatalf("opening output = %q, want %q", output.String(), opening)
+	}
+
+	const callTail = "ll:lookup]\n[Arg:name]\n" + "```\nbasil\n```" + "\n[/Arg]\n[/Call]"
+	project(projection, callTail)
+	if output.String() != opening {
+		t.Fatalf("tool invocation leaked into text: %q", output.String())
+	}
+	_, calls, err := bridge.Parse(opening + "\n[Ca" + callTail)
+	if err != nil || len(calls) != 1 || calls[0].Name != "lookup" || string(calls[0].Arguments) != `{"name":"basil"}` {
+		t.Fatalf("parsed calls = %+v, err = %v", calls, err)
+	}
+
+	for name, guarded := range map[string]ToolBridge{
+		"required tool":     {Definitions: bridge.Definitions, Choice: "required"},
+		"structured output": {Definitions: bridge.Definitions, JSONSchema: json.RawMessage(`{"type":"object"}`)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			output.Reset()
+			project(newStreamProjection(guarded, false), opening)
+			if output.Len() != 0 {
+				t.Fatalf("guarded opening was streamed: %q", output.String())
+			}
+		})
+	}
+}
