@@ -1,17 +1,45 @@
 package adapter
 
 import (
+	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/gin-gonic/gin"
 )
+
+// taskThinking 是允许在 -task 模型上使用 Chat 思考强度的实验性开关
+var taskThinking atomic.Bool
+
+// SetTaskThinking 设置是否允许在 -task 模型上使用 Chat 思考强度
+func SetTaskThinking(enabled bool) {
+	taskThinking.Store(enabled)
+}
+
+// allowTaskThinking 返回传给上游生成请求的 ThinkingExplicit：仅在开启 TASK_THINKING 时放行
+func allowTaskThinking(explicit bool) bool {
+	return explicit && taskThinking.Load()
+}
+
+// effectiveModel 在开启 TASK_THINKING 时把 -task 条目的思考档位替换为同一模型的 Chat 策略档位
+func effectiveModel(client *gemini.Client, model gemini.Model) gemini.Model {
+	if !taskThinking.Load() || model.Feature != gemini.FeatureTask {
+		return model
+	}
+	if levels := client.ChatThinkingLevels(model); len(levels) > 0 {
+		model.ThinkingLevels = levels
+	}
+	return model
+}
 
 // CatalogModel 是公开目录中的一个模型及其在账号间的上下文窗口范围
 type CatalogModel struct {
@@ -29,9 +57,18 @@ type CatalogModel struct {
 
 // Catalog 汇总已就绪或已读取目录的账号并在 API 中开放的模型目录，隐藏的模型不列出
 func Catalog(pool *balancer.AccountPool) []CatalogModel {
-	all := AllCatalog(pool)
-	visible := make([]CatalogModel, 0, len(all))
-	for _, model := range all {
+	return visibleModels(AllCatalog(pool))
+}
+
+// requestCatalog 汇总请求 API key 可用账号中已就绪或已读取目录的账号并在 API 中开放的模型目录，隐藏的模型不列出
+func requestCatalog(ctx context.Context, pool *balancer.AccountPool) []CatalogModel {
+	return visibleModels(catalogOf(pool.CatalogAccountsFor(ctx)))
+}
+
+// visibleModels 返回 models 中没有在设置中关闭的模型
+func visibleModels(models []CatalogModel) []CatalogModel {
+	visible := make([]CatalogModel, 0, len(models))
+	for _, model := range models {
 		if !model.Hidden {
 			visible = append(visible, model)
 		}
@@ -41,9 +78,21 @@ func Catalog(pool *balancer.AccountPool) []CatalogModel {
 
 // AllCatalog 汇总已就绪或已读取目录的账号的全部模型目录（含在设置中关闭的模型），追加 gemini-default、MODEL_MAPPING 中指向已有模型的别名与改名前的旧 ID
 func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
-	accounts := pool.CatalogAccounts()
+	return catalogOf(pool.CatalogAccounts())
+}
+
+// groupUsage 是同一模型分组（gemini.ModelGroup）在各账号目录中的就绪账号与上下文窗口范围
+type groupUsage struct {
+	accounts             []string
+	minWindow, maxWindow int
+}
+
+// catalogOf 汇总 accounts 的全部模型目录（含在设置中关闭的模型），追加 gemini-default、MODEL_MAPPING 中指向已有模型的别名与同一模型的其他公开 ID
+//
+// 账号数与上下文窗口按同一模型分组汇总，分组内各公开 ID 相同
+func catalogOf(accounts []balancer.CatalogAccount) []CatalogModel {
 	byID := make(map[string]CatalogModel)
-	hashesByID := make(map[string]map[string]bool)
+	usage := make(map[string]*groupUsage)
 	defaultVotes := make(map[string]int)
 	defaults := CatalogModel{Model: gemini.Model{ID: gemini.DefaultModelID, DisplayName: "Default", Description: "Each account's official default model", Capabilities: []string{"generateContent", "streamGenerateContent"}}}
 	hasOpenDefault := false
@@ -61,36 +110,41 @@ func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 			}
 			defaults.MaxInputTokenLimit = max(defaults.MaxInputTokenLimit, contextWindow)
 		}
+		counted := make(map[string]bool)
 		for _, model := range client.Models() {
+			model = effectiveModel(client, model)
 			if model.Default {
 				defaultVotes[model.ID]++
-			}
-			if model.Hash != "" {
-				if hashesByID[model.ID] == nil {
-					hashesByID[model.ID] = make(map[string]bool)
-				}
-				hashesByID[model.ID][model.Hash] = true
 			}
 			availability := byID[model.ID]
 			predefined := availability.PredefinedGem || model.PredefinedGem
 			if availability.ID == "" || len(model.ThinkingLevels) > len(availability.ThinkingLevels) {
 				availability.Model = model
+				availability.AliasOf = model.AliasOf
 			}
 			availability.PredefinedGem = predefined
-			if account.Ready {
-				availability.AccountCount++
-				availability.Accounts = append(availability.Accounts, account.ID)
-			}
-			if availability.MinInputTokenLimit == 0 || contextWindow < availability.MinInputTokenLimit {
-				availability.MinInputTokenLimit = contextWindow
-			}
-			if contextWindow > availability.MaxInputTokenLimit {
-				availability.MaxInputTokenLimit = contextWindow
-			}
 			byID[model.ID] = availability
+			group := gemini.ModelGroup(model.ID)
+			if counted[group] {
+				continue
+			}
+			counted[group] = true
+			total := usage[group]
+			if total == nil {
+				total = &groupUsage{minWindow: contextWindow}
+				usage[group] = total
+			}
+			if account.Ready {
+				total.accounts = append(total.accounts, account.ID)
+			}
+			total.minWindow, total.maxWindow = min(total.minWindow, contextWindow), max(total.maxWindow, contextWindow)
 		}
 	}
 	for id, model := range byID {
+		total := usage[gemini.ModelGroup(id)]
+		model.Accounts = slices.Clone(total.accounts)
+		model.AccountCount = len(model.Accounts)
+		model.MinInputTokenLimit, model.MaxInputTokenLimit = total.minWindow, total.maxWindow
 		model.Hidden = config.IsModelHidden(model.ID, model.PredefinedGem)
 		byID[id] = model
 	}
@@ -146,6 +200,7 @@ func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 			if err != nil {
 				continue
 			}
+			resolved = effectiveModel(account.Client, resolved)
 			matched = true
 			if !config.IsModelHidden(resolved.ID, resolved.PredefinedGem) {
 				hasOpen = true
@@ -172,29 +227,34 @@ func AllCatalog(pool *balancer.AccountPool) []CatalogModel {
 		target.Hidden = config.IsModelHidden(alias, false) || !hasOpen
 		models = append(models, target)
 	}
-	renames := gemini.ModelRenames()
-	olds := make([]string, 0, len(renames))
-	for old := range renames {
-		olds = append(olds, old)
+	listed := make(map[string]bool)
+	for _, model := range models {
+		listed[model.ID] = true
 	}
-	sort.Strings(olds)
-	for _, old := range olds {
-		rename := renames[old]
-		target, ok := byID[rename.Current]
-		if _, exists := byID[old]; !ok || exists || !hashesByID[rename.Current][rename.Hash] {
-			continue
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		for _, same := range gemini.SameModelIDs(id) {
+			if listed[same] {
+				continue
+			}
+			listed[same] = true
+			target := byID[id]
+			target.ID, target.AliasOf, target.Default = same, id, false
+			target.Hidden = target.Hidden || config.IsModelHidden(same, false)
+			models = append(models, target)
 		}
-		target.ID, target.AliasOf, target.Default = old, rename.Current, false
-		target.Hidden = target.Hidden || config.IsModelHidden(old, false)
-		models = append(models, target)
 	}
 	return models
 }
 
 // findModel 在公开目录中查找模型 ID、别名或改名前的旧 ID，ID 可带 models/ 或 google/ 前缀
 func findModel(pool *balancer.AccountPool, id string) (CatalogModel, bool) {
+	return findIn(Catalog(pool), id)
+}
+
+// findIn 在 models 中查找模型 ID、别名或改名前的旧 ID，ID 可带 models/ 或 google/ 前缀
+func findIn(models []CatalogModel, id string) (CatalogModel, bool) {
 	id = gemini.NormalizeModelID(id)
-	for _, model := range Catalog(pool) {
+	for _, model := range models {
 		if strings.EqualFold(model.ID, id) {
 			return model, true
 		}
@@ -202,20 +262,43 @@ func findModel(pool *balancer.AccountPool, id string) (CatalogModel, bool) {
 	return CatalogModel{}, false
 }
 
-// lookupModel 在公开目录中查找模型 ID 或别名，找不到时按 modelKnown 返回 503 或 404 错误
-func lookupModel(pool *balancer.AccountPool, id string) (CatalogModel, error) {
-	if model, ok := findModel(pool, id); ok {
+// lookupModel 在请求 API key 可用账号的公开目录中查找模型 ID 或别名，找不到时按 modelKnown 返回 503 或 404 错误
+func lookupModel(ctx context.Context, pool *balancer.AccountPool, id string) (CatalogModel, error) {
+	if model, ok := findIn(requestCatalog(ctx, pool), id); ok {
 		return model, nil
 	}
-	if err := modelKnown(pool, id); err != nil {
+	if err := modelKnown(ctx, pool, id); err != nil {
 		return CatalogModel{}, err
 	}
-	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(pool, id)}
+	return CatalogModel{}, &gemini.ProtocolError{HTTPStatus: http.StatusNotFound, Message: modelNotFoundMessage(ctx, pool, id)}
 }
 
-// modelNotFoundMessage 返回模型不存在的说明并列出可用模型
-func modelNotFoundMessage(pool *balancer.AccountPool, id string) string {
-	models := Catalog(pool)
+// localModelNames 返回请求范围内已登记的本机工具模型名；尚无已登记条目时返回可派生的 Task 模型名加 -local 后缀
+func localModelNames(ctx context.Context, pool *balancer.AccountPool) []string {
+	models := requestCatalog(ctx, pool)
+	var registered, candidates []string
+	for _, model := range models {
+		if model.CustomAppID != "" {
+			registered = append(registered, model.ID)
+		} else if model.Gem == "" && !model.TemporaryChat && model.Feature == gemini.FeatureTask {
+			candidates = append(candidates, model.ID+gemini.LocalModelSuffix)
+		}
+	}
+	if len(registered) > 0 {
+		return registered
+	}
+	return candidates
+}
+
+// modelNotFoundMessage 返回模型不存在的说明并列出请求 API key 可用账号中的模型；非 Task 的 -local 名称说明本机工具只支持 Task 模型
+func modelNotFoundMessage(ctx context.Context, pool *balancer.AccountPool, id string) string {
+	if strings.HasSuffix(gemini.NormalizeModelID(config.MapModel(id)), gemini.LocalModelSuffix) {
+		if names := localModelNames(ctx, pool); len(names) > 0 {
+			return fmt.Sprintf("模型 %q 不可用：本机工具只支持 Task 模型，可用模型：%s", id, strings.Join(names, ", "))
+		}
+		return fmt.Sprintf("模型 %q 不可用：本机工具只支持 Task 模型（例如 gemini-helium-task-local）", id)
+	}
+	models := requestCatalog(ctx, pool)
 	ids := make([]string, 0, len(models))
 	for _, model := range models {
 		ids = append(ids, model.ID)
@@ -228,7 +311,7 @@ func modelNotFoundMessage(pool *balancer.AccountPool, id string) string {
 
 func openAIModelObject(model CatalogModel) gin.H {
 	owner := "google"
-	if model.Feature != 0 || model.AliasOf != "" {
+	if model.Feature != 0 || model.AliasOf != "" || model.CustomAppID != "" {
 		owner = "gemini-web2api"
 	}
 	object := gin.H{
@@ -275,7 +358,7 @@ func geminiModelObject(model CatalogModel) gin.H {
 // ListModelsHandler 返回 OpenAI 模型目录，带 anthropic-version 头时返回 Anthropic 格式，没有任何目录时返回 503
 func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if len(pool.CatalogAccounts()) == 0 {
+		if len(pool.CatalogAccountsFor(c.Request.Context())) == 0 {
 			if c.GetHeader("anthropic-version") != "" {
 				writeClaudeError(c, http.StatusServiceUnavailable, "overloaded_error", errCatalogNotReady.Message)
 				return
@@ -283,7 +366,7 @@ func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 			writeOpenAIError(c, http.StatusServiceUnavailable, "upstream_error", errCatalogNotReady.Message)
 			return
 		}
-		models := Catalog(pool)
+		models := requestCatalog(c.Request.Context(), pool)
 		if c.GetHeader("anthropic-version") != "" {
 			data := make([]gin.H, 0, len(models))
 			for _, model := range models {
@@ -308,7 +391,7 @@ func ListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 func RetrieveModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bindScope(c, pool, c.Param("model"))
-		model, err := lookupModel(pool, c.Param("model"))
+		model, err := lookupModel(c.Request.Context(), pool, c.Param("model"))
 		anthropic := c.GetHeader("anthropic-version") != ""
 		switch {
 		case err != nil && anthropic:
@@ -326,11 +409,11 @@ func RetrieveModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 // GeminiListModelsHandler 按 pageSize 与 pageToken 分页返回 Gemini 模型目录，没有任何目录时返回 503
 func GeminiListModelsHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if len(pool.CatalogAccounts()) == 0 {
+		if len(pool.CatalogAccountsFor(c.Request.Context())) == 0 {
 			writeGeminiError(c, http.StatusServiceUnavailable, "UNAVAILABLE", errCatalogNotReady.Message)
 			return
 		}
-		models, next, err := geminiPage(c, Catalog(pool))
+		models, next, err := geminiPage(c, requestCatalog(c.Request.Context(), pool))
 		if err != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 			return
@@ -377,7 +460,7 @@ func geminiPage(c *gin.Context, items []CatalogModel) ([]CatalogModel, string, e
 func GeminiGetModelHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bindScope(c, pool, c.Param("model"))
-		model, err := lookupModel(pool, c.Param("model"))
+		model, err := lookupModel(c.Request.Context(), pool, c.Param("model"))
 		if err != nil {
 			writeGeminiError(c, upstreamStatus(err), geminiUpstreamStatus(err), err.Error())
 			return

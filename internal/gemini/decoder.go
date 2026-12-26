@@ -37,12 +37,16 @@ type FrameDecoder struct {
 	imageProgress   Phase
 	media           map[string]struct{}
 	lastSession     ConversationSnapshot
-	metadata        EventMetadataData
-	sawComplete     bool
-	sawError        bool
-	sawEnd          bool
+	// lost 是续接失效时上游新分配的会话
+	lost        ConversationSnapshot
+	metadata    EventMetadataData
+	sawComplete bool
+	sawError    bool
+	sawEnd      bool
 	// background 表示生成流以后台生成记录或运行中的 Task 状态结束，成品由 hNvQHb 读取
 	background bool
+	// videoBackground 表示生成流已收到 video_generation 后台进度，即使主候选伴随拒答文字先标完成，未收到媒体前仍需进入 hNvQHb 轮询
+	videoBackground bool
 	// awaitIncomplete 表示生成流没有完成的候选时按后台生成处理，用于 Deep Research 计划轮
 	awaitIncomplete bool
 	// continuedCID 是本轮续接的网页会话 ID，新会话为空
@@ -102,7 +106,7 @@ func (d *FrameDecoder) Decode(records func(yield func(streamRecord) error) error
 			return emit(Event{Kind: EventError, Err: protocolErr, FinishReason: FinishError})
 		case record.end:
 			d.sawEnd = true
-			if (d.background || d.awaitIncomplete) && !d.sawComplete && !d.sawError {
+			if ((d.background || d.awaitIncomplete) && !d.sawComplete || d.videoBackground && len(d.media) == 0) && !d.sawError {
 				d.background = true
 				return nil
 			}
@@ -176,6 +180,20 @@ func (d *FrameDecoder) finish(state *ConversationState, emit func(Event) error) 
 func bardProtocolError(code int) *ProtocolError {
 	err := &ProtocolError{HTTPStatus: 502, Code: code, Retryable: true}
 	switch code {
+	case 1030:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web 当前请求过多或服务过载 (1030)"
+	case 1031:
+		err.HTTPStatus = 400
+		err.Retryable = false
+		err.Message = "Google 账号存储空间已满，无法继续处理请求 (1031)"
+	case 1033:
+		err.HTTPStatus = 503
+		err.Cause = ErrAccountRestricted
+		err.Message = "Gemini Web 账号未通过信任校验 (1033)"
+	case 1036:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web 文件对话用量已达上限 (1036)"
 	case 1037:
 		err.HTTPStatus = 429
 		err.Message = "Gemini Web 账号的当前模型用量已达上限 (1037)"
@@ -186,6 +204,12 @@ func bardProtocolError(code int) *ProtocolError {
 	case 1052:
 		err.Retryable = false
 		err.Message = "Gemini Web 拒绝了模型请求头，模型暂不可用或协议已变化 (1052)"
+	case 1061:
+		err.HTTPStatus = 403
+		err.Message = "Gemini Web 当前账号不支持该功能或模型 (1061)"
+	case 1068:
+		err.HTTPStatus = 429
+		err.Message = "Gemini Web 动态视图用量已达上限 (1068)"
 	case 1095:
 		err.HTTPStatus = 429
 		err.Message = "Gemini Web 暂时限制了该账号的请求频率 (1095)"
@@ -214,11 +238,13 @@ func (d *FrameDecoder) reset() {
 	d.imageProgress = PhaseUnknown
 	d.media = make(map[string]struct{})
 	d.lastSession = ConversationSnapshot{}
+	d.lost = ConversationSnapshot{}
 	d.metadata = EventMetadataData{}
 	d.sawComplete = false
 	d.sawError = false
 	d.sawEnd = false
 	d.background = false
+	d.videoBackground = false
 }
 
 // conversationLostError 返回续接的网页会话已失效的 409 错误
@@ -229,6 +255,7 @@ func conversationLostError(message string) *ProtocolError {
 func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, emit func(Event) error) error {
 	session := d.sessionFromPayload(payload, state.Snapshot())
 	if d.continuedCID != "" && session.CID != d.continuedCID {
+		d.lost = session
 		return conversationLostError(fmt.Sprintf("续接的网页会话 %s 已在 Gemini Web 中失效，上游在新会话 %s 中作答", d.continuedCID, session.CID))
 	}
 	if session != d.lastSession {
@@ -244,6 +271,9 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 	if err := d.decodeImageProgress(payload, emit); err != nil {
 		return err
 	}
+	if err := d.decodeCustomMCPProgress(payload, emit); err != nil {
+		return err
+	}
 
 	container, ok := arrayAt(payload, 4)
 	if !ok {
@@ -254,6 +284,10 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 		candidate, ok := rawCandidate.([]any)
 		if !ok || !isCandidate(candidate) {
 			continue
+		}
+		if cardErr := parseCustomMCPConfirmCard(candidate); cardErr != nil {
+			d.sawError = true
+			return emit(Event{Kind: EventError, Err: cardErr, FinishReason: FinishError})
 		}
 		rcid, _ := stringAt(candidate, 0)
 		if rcid != "" && rcid != state.Snapshot().RCID {
@@ -311,6 +345,7 @@ func (d *FrameDecoder) decodeImageProgress(payload []any, emit func(Event) error
 	status, _ := intAt(raw, 1, 2)
 	if tool == "video_generation" {
 		d.background = true
+		d.videoBackground = true
 	}
 	if task, ok := intAt(raw, 12, 4, 0); ok {
 		d.background = task == 4
@@ -330,6 +365,67 @@ func (d *FrameDecoder) decodeImageProgress(payload []any, emit func(Event) error
 	}
 	d.imageProgress = phase
 	return emit(Event{Kind: EventImageProgress, Phase: phase})
+}
+
+// decodeCustomMCPProgress 从 f7.f13（Remy 任务帧）与 f25.f1 提取官网自定义应用调用的本机工具名
+func (d *FrameDecoder) decodeCustomMCPProgress(payload []any, emit func(Event) error) error {
+	if meta, ok := jspbField(payload, 24); ok {
+		if entry, ok := arrayAt(meta, 0); ok {
+			extID, _ := stringAt(entry, 0)
+			toolName, _ := stringAt(entry, 1)
+			if strings.HasPrefix(extID, customMCPExtensionPrefix) && toolName != "" {
+				if err := emit(Event{Kind: EventMCPTool, Delta: toolName}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if prog, ok := jspbField(payload, 6); ok {
+		if remy, ok := arrayAt(prog, 12); ok {
+			if call, ok := arrayAt(remy, 0); ok {
+				if toolName, ok := stringAt(call, 7, 0, 1); ok && toolName != "" {
+					if err := emit(Event{Kind: EventMCPTool, Delta: toolName}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// parseCustomMCPConfirmCard 检测官网在 candidate[12][34] 下发的自定义 MCP 操作确认卡（154），避免把占位链接当成正常回复返回
+func parseCustomMCPConfirmCard(candidate []any) *ProtocolError {
+	cards, ok := richContentField(candidate, 34)
+	if !ok {
+		return nil
+	}
+	rows, ok := cards.([]any)
+	if !ok {
+		return nil
+	}
+	for _, raw := range rows {
+		pair, ok := raw.([]any)
+		if !ok || len(pair) < 2 {
+			continue
+		}
+		bundle, ok := pair[1].(map[string]any)
+		if !ok {
+			continue
+		}
+		card, ok := bundle["154"].([]any)
+		if !ok {
+			continue
+		}
+		appName, _ := stringAt(card, 1)
+		prompt, _ := stringAt(card, 2)
+		msg := "Gemini 官网要求在网页端确认该本机工具操作"
+		if appName != "" || prompt != "" {
+			msg = fmt.Sprintf("Gemini 官网要求确认自定义应用操作（%s）：%s", appName, prompt)
+		}
+		return &ProtocolError{HTTPStatus: 409, Message: msg}
+	}
+	return nil
 }
 
 func (d *FrameDecoder) sessionFromPayload(payload []any, current ConversationSnapshot) ConversationSnapshot {
@@ -422,7 +518,7 @@ func (d *FrameDecoder) decodeContent(candidate []any, candidateIndex int, emit f
 		}
 	}
 	d.texts[candidateIndex] = text
-	text = text[:pendingLinkStart(text)]
+	text = text[:pendingTailStart(text)]
 	if event, changed := diffSnapshot(EventText, candidateIndex, d.emittedText[candidateIndex], text); changed {
 		d.emittedText[candidateIndex] = text
 		if err := emit(event); err != nil {
@@ -447,9 +543,10 @@ func trimTranscriptEnd(text string) string {
 
 // visibleContent 把候选正文原文 raw 转为输出的正文与代码块，返回正文、代码块与引用标记指向的网页来源，代码块偏移为它在正文中的 rune 位置
 func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Citation) {
-	raw = stripFollowUps(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw))))
+	raw = stripFollowUps(stripProhibitToolCalling(expandImageResults(candidate, renderWidgets(candidate, stripContentCards(candidate, raw)))))
 	tables := citationTables(candidate)
-	text, codes := parseStructuredContent(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
+	prepared := stripOfficialMarkers(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
+	text, codes := parseStructuredContent(prepared)
 	text = trimTranscriptEnd(text)
 	for index, code := range codes {
 		prefix, _ := takeCitations(string([]rune(text)[:code.Offset]), tables)
@@ -460,11 +557,13 @@ func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Cita
 }
 
 func (d *FrameDecoder) flushText(candidateIndex int, emit func(Event) error) error {
-	event, changed := diffSnapshot(EventText, candidateIndex, d.emittedText[candidateIndex], d.texts[candidateIndex])
+	text := d.texts[candidateIndex]
+	text = text[:unclosedProhibitStart(text)]
+	event, changed := diffSnapshot(EventText, candidateIndex, d.emittedText[candidateIndex], text)
 	if !changed {
 		return nil
 	}
-	d.emittedText[candidateIndex] = d.texts[candidateIndex]
+	d.emittedText[candidateIndex] = text
 	return emit(event)
 }
 
@@ -522,6 +621,9 @@ func (d *FrameDecoder) decodeMedia(candidate []any, candidateIndex int, session 
 		if err := d.emitGeneratedFile(candidate, candidateIndex, MediaGeneratedVideo, file, placeholder, emit); err != nil {
 			return err
 		}
+		if err := d.decodeAnimatedImages(candidate, candidateIndex, raw, emit); err != nil {
+			return err
+		}
 	}
 	if raw, ok := richContentField(candidate, 86); ok {
 		audio, _ := valueAt(raw, 0, 1)
@@ -575,9 +677,65 @@ var (
 	structuredCodePattern = regexp.MustCompile("(?m)^```([^?`\\r\\n]*)\\?(code_reference|code_stdout|code_stderr)&code_event_index=(\\d+)\\r?\\n")
 	// generatedImageTagPattern 匹配正文中标出生成图片位置的图片标记，第 1 组为占位地址去掉 http://googleusercontent.com/ 的部分
 	generatedImageTagPattern = regexp.MustCompile(`<Image alt="[^"]*" src="(image_generation_content/\d+)"/>`)
-	artifactPattern          = regexp.MustCompile("(?m)^(?:https?://googleusercontent\\.com/(?:image_generation_content|generated_video_content|generated_music_content)/\\S+|" + generatedImageTagPattern.String() + ")\\s*")
+	artifactPattern          = regexp.MustCompile("(?m)^(?:https?://googleusercontent\\.com/(?:image_generation_content|generated_video_content|generated_music_content|generated_animated_image)/\\S+|" + generatedImageTagPattern.String() + ")\\s*")
 	generatedVideoPattern    = regexp.MustCompile(`https?://googleusercontent\.com/generated_video_content/\S+`)
 )
+
+// fullSizeImageAssetURL 给生成图/GIF 的 lh3 地址补上 =s0，避免 prepareGeneratedMediaURL 追加 =s1024-rj 把动图压成静态 JPEG
+func fullSizeImageAssetURL(mediaURL, mimeType string) string {
+	if !strings.HasPrefix(strings.ToLower(mimeType), "image/") || !strings.Contains(mediaURL, "lh3.googleusercontent.com/") {
+		return mediaURL
+	}
+	slash := strings.LastIndexByte(mediaURL, '/')
+	if slash >= 0 && !strings.Contains(mediaURL[slash+1:], "=") {
+		return mediaURL + "=s0"
+	}
+	return mediaURL
+}
+
+// decodeAnimatedImages 提取视频模型（models/omni_1p5_gif）在富内容第 60 项 [0][0][9] 下输出的循环 GIF 动图
+func (d *FrameDecoder) decodeAnimatedImages(candidate []any, candidateIndex int, raw any, emit func(Event) error) error {
+	itemsValue, ok := valueAt(raw, 0, 0, 9)
+	if !ok {
+		return nil
+	}
+	items, ok := itemsValue.([]any)
+	if !ok {
+		return nil
+	}
+	generator, _ := stringAt(raw, 0, 0, 1, 2, 2)
+	placeholder, _ := stringAt(raw, 0, 0, 2, 0)
+	for _, entry := range items {
+		mediaURL, _ := stringAt(entry, 3)
+		mimeType, _ := stringAt(entry, 11)
+		if !strings.Contains(mediaURL, "lh3.googleusercontent.com/gg/") || !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+			continue
+		}
+		fileName, _ := stringAt(entry, 2)
+		if fileName == "" {
+			fileName = "animated_image.gif"
+		}
+		width, _ := intAt(entry, 15, 0)
+		height, _ := intAt(entry, 15, 1)
+		sizeBytes, _ := intAt(entry, 15, 2)
+		if err := d.emitMedia(candidateIndex, &Media{
+			Type:        MediaGeneratedImage,
+			URL:         fullSizeImageAssetURL(mediaURL, mimeType),
+			Title:       fileName,
+			FileName:    fileName,
+			MIMEType:    mimeType,
+			Generator:   generator,
+			Placeholder: placeholder,
+			Width:       width,
+			Height:      height,
+			SizeBytes:   sizeBytes,
+			Offset:      mediaPlaceholderOffset(candidate, placeholder),
+		}, emit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func parseStructuredContent(raw string) (string, []codeSnapshot) {
 	if !strings.Contains(raw, "&code_event_index=") {
@@ -774,6 +932,103 @@ func expandImageResults(candidate []any, raw string) string {
 
 // followUpPattern 匹配官网渲染为追问按钮的 FollowUp、Elicitation 标记与 ElicitationsGroup 标记组
 var followUpPattern = regexp.MustCompile(`(?s)<(?:FollowUp|Elicitation)\s[^>]*/>\n?|<ElicitationsGroup[\s>].*?</ElicitationsGroup>\n?`)
+
+// prohibitToolOpenPattern 匹配上游注入的禁止调用工具开标签
+var prohibitToolOpenPattern = regexp.MustCompile(`(?i)<prohibit_tool_calling>`)
+
+// prohibitToolClosePattern 匹配上游注入的禁止调用工具闭合标签
+var prohibitToolClosePattern = regexp.MustCompile(`(?i)</prohibit_tool_calling>`)
+
+// prohibitToolOpenTag 是上游注入的禁止调用工具开标签
+const prohibitToolOpenTag = "<prohibit_tool_calling>"
+
+// inRanges 判断字节偏移 pos 是否落在有序区间列表 spans 的某个区间内
+func inRanges(spans [][2]int, pos int) bool {
+	for _, span := range spans {
+		if pos >= span[0] && pos < span[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// stripProhibitToolCalling 去掉代码以外成对的 <prohibit_tool_calling> 块与孤立闭合标签，偏移均基于原文
+func stripProhibitToolCalling(raw string) string {
+	if !prohibitToolOpenPattern.MatchString(raw) && !prohibitToolClosePattern.MatchString(raw) {
+		return raw
+	}
+	spans := proseRanges(raw)
+	opens := prohibitToolOpenPattern.FindAllStringIndex(raw, -1)
+	closes := prohibitToolClosePattern.FindAllStringIndex(raw, -1)
+	var result strings.Builder
+	cursor := 0
+	oi, ci := 0, 0
+	for oi < len(opens) || ci < len(closes) {
+		for oi < len(opens) && (!inRanges(spans, opens[oi][0]) || opens[oi][0] < cursor) {
+			oi++
+		}
+		for ci < len(closes) && (!inRanges(spans, closes[ci][0]) || closes[ci][0] < cursor) {
+			ci++
+		}
+		if oi < len(opens) && (ci >= len(closes) || opens[oi][0] < closes[ci][0]) {
+			openStart, openEnd := opens[oi][0], opens[oi][1]
+			oi++
+			for ci < len(closes) && (!inRanges(spans, closes[ci][0]) || closes[ci][0] < openEnd) {
+				ci++
+			}
+			if ci < len(closes) {
+				result.WriteString(raw[cursor:openStart])
+				cursor = closes[ci][1]
+				ci++
+				continue
+			}
+			break
+		}
+		if ci < len(closes) {
+			result.WriteString(raw[cursor:closes[ci][0]])
+			cursor = closes[ci][1]
+			ci++
+		}
+	}
+	if cursor == 0 {
+		return raw
+	}
+	result.WriteString(raw[cursor:])
+	return result.String()
+}
+
+// unclosedProhibitStart 返回代码以外首个尚未闭合的完整 <prohibit_tool_calling> 开标签起点，没有时返回正文长度
+func unclosedProhibitStart(text string) int {
+	if !prohibitToolOpenPattern.MatchString(text) {
+		return len(text)
+	}
+	spans := proseRanges(text)
+	for _, loc := range prohibitToolOpenPattern.FindAllStringIndex(text, -1) {
+		if inRanges(spans, loc[0]) {
+			return loc[0]
+		}
+	}
+	return len(text)
+}
+
+// pendingProhibitStart 返回代码以外正文末尾尚未闭合的 <prohibit_tool_calling> 块或开标签前缀的起点，没有时返回正文长度
+func pendingProhibitStart(text string) int {
+	pos := unclosedProhibitStart(text)
+	spans := proseRanges(text)
+	for _, span := range spans {
+		if span[1] != len(text) {
+			continue
+		}
+		prose := text[span[0]:]
+		if start := strings.LastIndexByte(prose, '<'); start >= 0 {
+			tail := prose[start:]
+			if len(tail) < len(prohibitToolOpenTag) && strings.EqualFold(tail, prohibitToolOpenTag[:len(tail)]) && span[0]+start < pos {
+				pos = span[0] + start
+			}
+		}
+	}
+	return pos
+}
 
 // followUpStartPattern 匹配追问标记的开头
 var followUpStartPattern = regexp.MustCompile(`<(?:FollowUp|Elicitation)\s|<ElicitationsGroup[\s>]`)
@@ -1009,6 +1264,188 @@ func autolinked(label, target string) bool {
 		}
 	}
 	return false
+}
+
+// officialMarkerPattern 匹配官网前端不显示、且未被引用表消费的渲染标记（[cite_start]、[cite: N] 与 <StyleElicitation />）
+var officialMarkerPattern = regexp.MustCompile(`\[cite_start\]|\[cite:\s*\d+(?:\s*,\s*\d+)*\]|(?:\r?\n[ \t]*)?<StyleElicitation\s*/>`)
+
+var (
+	pendingCitePattern    = regexp.MustCompile(`\[cite:\s*(?:\d+(?:\s*,\s*\d*)*)?$`)
+	pendingMarkerPrefixes = []string{"[cite_start]", "[cite:", "<StyleElicitation />", "<StyleElicitation/>"}
+)
+
+// pendingMarkerOffset 返回片段末尾尚未写完的官网渲染标记起点，没有时返回 len(seg)
+func pendingMarkerOffset(seg string) int {
+	pos := len(seg)
+	if loc := pendingCitePattern.FindStringIndex(seg); loc != nil && loc[0] < pos {
+		pos = loc[0]
+	}
+	for _, marker := range pendingMarkerPrefixes {
+		for size := min(len(seg), len(marker)-1); size >= 2; size-- {
+			if strings.HasSuffix(seg, marker[:size]) {
+				if idx := len(seg) - size; idx < pos {
+					pos = idx
+				}
+				break
+			}
+		}
+	}
+	return pos
+}
+
+// stripOfficialMarkers 在代码、引用行与引号之外去掉未映射的官网渲染标记，保留代码块、引用原文与引号内的工具参数
+func stripOfficialMarkers(text string) string {
+	if !strings.Contains(text, "[cite") && !strings.Contains(text, "<StyleElicitation") {
+		return text
+	}
+	return outsideCode(text, func(prose string) string {
+		var result strings.Builder
+		for start := 0; start < len(prose); {
+			end := strings.IndexByte(prose[start:], '\n')
+			next := len(prose)
+			if end >= 0 {
+				end += start
+				next = end + 1
+			} else {
+				end = len(prose)
+			}
+			line := prose[start:end]
+			if strings.HasPrefix(strings.TrimLeft(line, " \t"), ">") {
+				result.WriteString(prose[start:next])
+				start = next
+				continue
+			}
+			cleaned := stripUnquotedMarkers(line)
+			if strings.TrimSpace(cleaned) == "" && strings.Contains(line, "<StyleElicitation") {
+				if next == len(prose) {
+					trimmed := strings.TrimRight(result.String(), "\r\n")
+					result.Reset()
+					result.WriteString(trimmed)
+					break
+				}
+				start = next
+				continue
+			}
+			result.WriteString(cleaned)
+			if next > end {
+				result.WriteByte('\n')
+			}
+			start = next
+		}
+		return result.String()
+	})
+}
+
+// unquotedSpans 返回单行中不在引号（"..."、“...”、「...」、『...』、独立 '...'）内的字节区间
+func unquotedSpans(line string) [][2]int {
+	var spans [][2]int
+	open := 0
+	var quote rune
+	var prev rune
+	escaped := false
+	for index, ch := range line {
+		if quote != 0 {
+			if quote == '"' && escaped {
+				escaped = false
+				prev = ch
+				continue
+			}
+			if quote == '"' && ch == '\\' {
+				escaped = true
+				prev = ch
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				open = index + utf8.RuneLen(ch)
+			}
+			prev = ch
+			continue
+		}
+		var closer rune
+		switch ch {
+		case '"':
+			if !unicode.IsDigit(prev) && !unicode.IsLetter(prev) {
+				closer = '"'
+			}
+		case '“':
+			closer = '”'
+		case '「':
+			closer = '」'
+		case '『':
+			closer = '』'
+		case '\'':
+			if prev == 0 || unicode.IsSpace(prev) || strings.ContainsRune("([{:,-=", prev) {
+				if rest := line[index+1:]; strings.IndexByte(rest, '\'') >= 0 {
+					closer = '\''
+				}
+			}
+		}
+		if closer != 0 {
+			if index > open {
+				spans = append(spans, [2]int{open, index})
+			}
+			quote = closer
+			escaped = false
+		}
+		prev = ch
+	}
+	if quote == 0 && open < len(line) {
+		spans = append(spans, [2]int{open, len(line)})
+	}
+	return spans
+}
+
+// stripUnquotedMarkers 去掉单行中引号外的官网渲染标记
+func stripUnquotedMarkers(line string) string {
+	if !strings.Contains(line, "[cite") && !strings.Contains(line, "<StyleElicitation") {
+		return line
+	}
+	return transformRanges(line, unquotedSpans(line), func(seg string) string {
+		return officialMarkerPattern.ReplaceAllString(seg, "")
+	})
+}
+
+// pendingTailStart 返回代码以外正文末尾尚未写完的 Markdown 链接、官网渲染标记或禁止调用工具块前缀的起点，没有时返回正文长度
+func pendingTailStart(text string) int {
+	pos := pendingLinkStart(text)
+	if marker := pendingMarkerStart(text); marker < pos {
+		pos = marker
+	}
+	if prohibit := pendingProhibitStart(text); prohibit < pos {
+		pos = prohibit
+	}
+	return pos
+}
+
+// pendingMarkerStart 返回代码与引号以外正文末尾尚未写完的 [cite_start]、[cite: N] 或 <StyleElicitation /> 起点
+func pendingMarkerStart(text string) int {
+	for _, span := range proseRanges(text) {
+		if span[1] != len(text) {
+			continue
+		}
+		seg := text[span[0]:]
+		lineOffset := strings.LastIndexByte(seg, '\n') + 1
+		line := seg[lineOffset:]
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), ">") {
+			return len(text)
+		}
+		for _, u := range unquotedSpans(line) {
+			if u[1] != len(line) {
+				continue
+			}
+			if offset := pendingMarkerOffset(line[u[0]:]); offset < len(line[u[0]:]) {
+				pos := span[0] + lineOffset + u[0] + offset
+				if strings.HasPrefix(text[pos:], "<S") {
+					for pos > span[0] && (text[pos-1] == '\n' || text[pos-1] == '\r') {
+						pos--
+					}
+				}
+				return pos
+			}
+		}
+	}
+	return len(text)
 }
 
 // pendingLinkStart 返回代码以外正文末尾尚未写完的 Markdown 链接的起点，写完后它可能还原为原文，没有时返回正文长度

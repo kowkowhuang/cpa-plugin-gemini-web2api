@@ -27,16 +27,16 @@ import (
 // videoDuration 是官网 Create video 生成的视频时长
 const videoDuration = "10"
 
-// videoModel 判断模型是否为官网 Create video 工具
+// videoModel 判断模型是否为官网 Create video 视频生成工具
 func videoModel(pool *balancer.AccountPool, id string) bool {
 	model, ok := findModel(pool, config.MapModel(id))
-	return ok && model.Feature == gemini.FeatureVideo
+	return ok && model.Feature == gemini.FeatureVideo && model.FormatOption == 0
 }
 
 // defaultVideoModel 返回目录中的视频模型
 func defaultVideoModel(pool *balancer.AccountPool) string {
 	for _, model := range Catalog(pool) {
-		if model.Feature == gemini.FeatureVideo && model.AliasOf == "" {
+		if model.Feature == gemini.FeatureVideo && model.FormatOption == 0 && model.AliasOf == "" {
 			return model.ID
 		}
 	}
@@ -79,11 +79,12 @@ func runVideoJob(c *gin.Context, pool *balancer.AccountPool, store *requestdb.St
 	startBackgroundJob(c, store, job.id, "videos", job.model, 1, 0, func(ctx context.Context, _ *gin.Context) (func(), error) {
 		update("in_progress", nil)
 		result := generateVideo(ctx, pool, store, job)
-		status := "completed"
 		if result.err != nil {
-			status = "failed"
+			return nil, result.err
 		}
-		return func() { update(status, &result) }, result.err
+		return func() { update("completed", &result) }, nil
+	}, func(_ context.Context, _ *gin.Context, err error) func() {
+		return func() { update("failed", &videoResult{err: err}) }
 	})
 }
 
@@ -320,7 +321,7 @@ func VideoCreateHandler(pool *balancer.AccountPool, store *requestdb.Store) gin.
 			writeOpenAIError(c, http.StatusNotFound, "model_not_found", unavailableCapability("video generation on the ready accounts"))
 			return
 		}
-		if err := modelKnown(pool, request.Model); err != nil {
+		if err := modelKnown(c.Request.Context(), pool, request.Model); err != nil {
 			writeOpenAIError(c, upstreamStatus(err), openAIUpstreamCode(err), err.Error())
 			return
 		}

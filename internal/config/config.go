@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -18,17 +19,20 @@ const PredefinedGemsSelector = "predefined-gems"
 
 // Defaults 是默认配置项参考值
 var Defaults = map[string]string{
+
 	"ACCOUNT_COOLDOWN": "2m", "SESSION_TTL": "30m", "INIT_TIMEOUT": "20s", "MODEL_MAPPING": "", "HIDDEN_MODELS": "gemini-canvas,gemini-guided-learning," + PredefinedGemsSelector,
-	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false",
+	"GEMINI_SAVE_HISTORY": "false", "GEMINI_CONTINUE_SESSION": "false", "TASK_THINKING": "false",
 	"LOG_LEVEL": "info", "LOG_FORMAT": "text", "REQUEST_BODY_LOG": "false", "LOG_FILE": "true", "LOG_MAX_TOTAL_MB": "500",
 	"PER_ACCOUNT_CONCURRENCY": "1", "ROUTING_STRATEGY": "round-robin",
-	"FIRST_EVENT_HEDGE": "auto", "FIRST_EVENT_HEDGE_MODELS": "gemini-4-carbon",
+	"FIRST_EVENT_HEDGE": "off", "FIRST_EVENT_HEDGE_MODELS": "gemini-4-carbon", "FIRST_EVENT_TIMEOUT": "off",
 	"NONSTREAM_KEEPALIVE": "true", "FAKE_STREAM": "false",
-	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "",
+	"ACCOUNT_ORDER": "", "MODEL_ACCOUNTS": "", "MAX_ACCOUNT_SWITCHES": "", "MAX_QUOTA_SWITCHES": "off", "ACCOUNT_SWITCH_INTERVAL": "off",
+	"LOCAL_MCP_ENABLED": "false", "LOCAL_MCP_DIR": "", "LOCAL_MCP_MODE": "confirm", "LOCAL_MCP_ALLOW_COMMAND": "false", "LOCAL_MCP_PUBLIC_URL": "", "LOCAL_MCP_LISTEN_ADDR": "",
 }
 
 // Config 保存插件运行期所需的全部配置
 type Config struct {
+
 	AuthStatePaths  []string
 	ProxyURL        string
 	AccountCooldown time.Duration
@@ -40,6 +44,8 @@ type Config struct {
 	SaveHistory  bool
 	// ContinueSession 为真时后续请求续接已登记的网页会话，为假时每个请求新建网页会话
 	ContinueSession bool
+	// TaskThinking 为真时在 /v1/models 为 -task 模型列出同模型的 Chat 思考强度，并允许在 -task 请求上显式指定这些档位
+	TaskThinking bool
 	// NonstreamKeepalive 为真时非流式请求等待结果期间每 10 秒写出一个换行
 	NonstreamKeepalive bool
 	// FakeStream 为真时流式请求收齐完整结果后再按流式输出
@@ -57,6 +63,14 @@ type Config struct {
 	ModelAccounts         map[string][]string
 	FirstEventHedge       string
 	FirstEventHedgeModels []string
+	// FirstEventTimeout 是单次尝试等待首个上游事件的最长时间：off 或正整数秒
+	FirstEventTimeout string
+	// MaxAccountSwitches 是非额度失败时一个请求最多换账号的次数，-1 表示每个可用账号各试一次
+	MaxAccountSwitches int
+	// MaxQuotaSwitches 是额度用尽时一个请求最多换账号的次数：off 表示不限，0 表示不换号，正整数为上限
+	MaxQuotaSwitches string
+	// AccountSwitchInterval 是同一请求内换号前的最短等待间隔：off 或正整数秒
+	AccountSwitchInterval string
 }
 var (
 	modelMapping = map[string]string{}
@@ -71,6 +85,7 @@ var (
 func init() {
 	SetHiddenModels(NormalizeHiddenModels(Defaults["HIDDEN_MODELS"]))
 }
+
 
 // NormalizeHiddenModels 解析逗号分隔的隐藏模型名单，规范为小写、去前缀与去重排序后的切片
 func NormalizeHiddenModels(value string) []string {
@@ -163,6 +178,58 @@ func MapModel(model string) string {
 	return model
 }
 
+func envOrDefault(key string) string {
+	return cmp.Or(strings.TrimSpace(Defaults[key]), "")
+}
+
+// ParseOptionalSeconds 把 off 或正整数秒配置项转为时长，off 或空值为 0
+func ParseOptionalSeconds(value string) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 0
+}
+
+// ParseQuotaSwitches 把 MAX_QUOTA_SWITCHES 的规范写法转为次数，off 或空值为 -1
+func ParseQuotaSwitches(value string) int {
+	if value == "" || strings.EqualFold(strings.TrimSpace(value), "off") {
+		return -1
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || number < 0 {
+		return -1
+	}
+	return number
+}
+
+// ParseAccountSwitches 把 MAX_ACCOUNT_SWITCHES 的规范写法转为次数，空值为 -1
+func ParseAccountSwitches(value string) int {
+	if value == "" {
+		return -1
+	}
+	number, err := strconv.Atoi(value)
+	if err != nil || number < 0 {
+		return -1
+	}
+	return number
+}
+
+// FormatAccountSwitches 把换号次数写成 MAX_ACCOUNT_SWITCHES 的规范写法，-1 为空值
+func FormatAccountSwitches(limit int) string {
+	if limit < 0 {
+		return ""
+	}
+	return strconv.Itoa(limit)
+}
+
+// FormatModelMapping 按别名排序输出 MODEL_MAPPING 格式的映射
+func FormatModelMapping(mapping map[string]string) string {
+	pairs := make([]string, 0, len(mapping))
+	for _, alias := range slices.Sorted(maps.Keys(mapping)) {
+		pairs = append(pairs, alias+":"+mapping[alias])
+	}
+	return strings.Join(pairs, ",")
+}
 // SplitList 按逗号拆分列表配置，去掉各项首尾空白与空项
 func SplitList(value string) []string {
 	parts := strings.Split(value, ",")

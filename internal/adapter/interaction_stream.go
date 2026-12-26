@@ -225,8 +225,14 @@ func (s *interactionStream) tail(parts []gin.H) error {
 			continue
 		}
 		if step := s.codes.step(part); step != nil {
-			if err := s.open(step); err != nil {
+			start, delta := interactionStepStream(step)
+			if err := s.open(start); err != nil {
 				return err
+			}
+			if delta != nil {
+				if err := s.delta(delta); err != nil {
+					return err
+				}
 			}
 			if err := s.stop(); err != nil {
 				return err
@@ -234,6 +240,17 @@ func (s *interactionStream) tail(parts []gin.H) error {
 		}
 	}
 	return s.stop()
+}
+
+// interactionStepStream 返回代码与函数调用步骤的 step.start 内容与增量：函数调用的 start 带空参数对象，arguments_delta 增量以 JSON 字符串携带完整参数，其余步骤 start 带完整内容、没有增量
+func interactionStepStream(step gin.H) (start gin.H, delta gin.H) {
+	if step["type"] != "function_call" {
+		return step, nil
+	}
+	start = maps.Clone(step)
+	start["arguments"] = gin.H{}
+	arguments, _ := json.Marshal(step["arguments"])
+	return start, gin.H{"type": "arguments_delta", "arguments": string(arguments)}
 }
 
 // streamInteraction 以事件流返回交互；background 时保存 in_progress 的交互，客户端断开后生成继续并保存结果
@@ -258,12 +275,29 @@ func streamInteraction(c *gin.Context, pool *balancer.AccountPool, store *reques
 		return
 	}
 	projection := newStreamProjection(run.bridge, run.includeThoughts)
+	if isLocalMCPModel(run.model) {
+		projection.holdForLocalMCP()
+	}
 	object, response, err := run.execute(c, ctx, pool, func(event gemini.Event) error {
 		if !usageOnly(event) {
 			keepalive.release()
 		}
 		return projection.project(event, stream.live)
 	}, projection)
+	if err == nil {
+		if steps, ok := object["steps"].([]gin.H); ok {
+			for _, step := range steps {
+				if step["type"] == "mcp_server_tool_call" || step["type"] == "mcp_server_tool_result" {
+					if err = stream.open(step); err != nil {
+						break
+					}
+					if err = stream.stop(); err != nil {
+						break
+					}
+				}
+			}
+		}
+	}
 	if err == nil {
 		stream.citations = interactionCitations(object)
 		err = stream.tail(geminiResponseParts(projectGeminiStreamTail(response, projection)))
@@ -317,9 +351,12 @@ func startBackgroundInteraction(c *gin.Context, pool *balancer.AccountPool, stor
 	startBackgroundJob(c, store, run.id, "interactions", run.model, len(run.input), len(run.request.Tools), func(ctx context.Context, background *gin.Context) (func(), error) {
 		object, _, err := run.execute(background, ctx, pool, nil, nil)
 		if err != nil {
-			object = failedInteraction(background, run, err)
+			return nil, err
 		}
-		return func() { saveInteraction(ctx, store, run, object) }, err
+		return func() { saveInteraction(ctx, store, run, object) }, nil
+	}, func(ctx context.Context, background *gin.Context, err error) func() {
+		object := failedInteraction(background, run, err)
+		return func() { saveInteraction(ctx, store, run, object) }
 	})
 	c.JSON(http.StatusOK, fieldorder.Official("interactions", started))
 }
@@ -413,7 +450,7 @@ func replayInteraction(w http.ResponseWriter, stored requestdb.StoredResponse, s
 		return
 	}
 	for index, step := range steps {
-		start := maps.Clone(step)
+		start, callDelta := interactionStepStream(maps.Clone(step))
 		switch step["type"] {
 		case "model_output":
 			start["content"] = []any{}
@@ -425,6 +462,9 @@ func replayInteraction(w http.ResponseWriter, stored requestdb.StoredResponse, s
 			return
 		}
 		var deltas []gin.H
+		if callDelta != nil {
+			deltas = append(deltas, callDelta)
+		}
 		switch step["type"] {
 		case "model_output":
 			contents, _ := step["content"].([]gin.H)

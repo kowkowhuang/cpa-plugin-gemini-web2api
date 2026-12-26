@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/gin-gonic/gin"
 )
@@ -106,10 +107,13 @@ var toolList = []tool{
 	},
 	{
 		name: "start_deep_research", title: "Start Deep Research", selectsModel: true, feature: gemini.FeatureDeepResearch,
-		description: "Start a Gemini Deep Research report. It browses many sources and takes several minutes or longer; poll get_deep_research with the returned id.",
-		properties:  gin.H{"query": gin.H{"type": "string", "description": "The research topic or question."}},
-		required:    []string{"query"},
-		call:        startResearch,
+		description: "Start a Gemini Deep Research report. It browses many sources and takes several minutes or longer; poll get_deep_research with the returned id, or pass a progressToken to wait for the report with progress notifications.",
+		properties: gin.H{
+			"query":            gin.H{"type": "string", "description": "The research topic or question."},
+			"reasoning_effort": gin.H{"type": "string", "enum": []string{"low", "medium", "high"}, "description": "Thinking intensity for the research model."},
+		},
+		required: []string{"query"},
+		call:     startResearch,
 	},
 	{
 		name: "get_deep_research", title: "Get Deep Research", readOnly: true,
@@ -142,7 +146,7 @@ func (s *server) tools() []gin.H {
 		if item.selectsModel {
 			var models []string
 			for _, model := range catalog {
-				if model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" {
+				if model.CustomAppID == "" && model.Feature == item.feature && model.AliasOf == "" && model.Gem == "" && !(item.feature == gemini.FeatureVideo && model.FormatOption != 0) {
 					models = append(models, model.ID)
 				}
 			}
@@ -161,13 +165,26 @@ func (s *server) tools() []gin.H {
 	return definitions
 }
 
-// model 返回请求的模型，未指定时返回目录中该功能的模型，功能为 0 时返回目录的默认模型
+// model 返回请求的模型，未指定时返回目录中该功能的模型，功能为 0 时返回目录的默认模型；拒绝挂载本机应用的 -local 模型
 func (s *server) model(args arguments, feature gemini.Feature) (string, error) {
-	if model := args.str("model"); model != "" {
-		return model, nil
+	if requested := args.str("model"); requested != "" {
+		base, err := adapter.StripModelSuffix(requested)
+		if err != nil {
+			return "", err
+		}
+		normalized := gemini.NormalizeModelID(config.MapModel(base))
+		if strings.HasSuffix(normalized, gemini.LocalModelSuffix) {
+			return "", fmt.Errorf("local MCP models are not supported by this tool")
+		}
+		for _, model := range adapter.Catalog(s.pool) {
+			if model.CustomAppID != "" && strings.EqualFold(model.ID, normalized) {
+				return "", fmt.Errorf("local MCP models are not supported by this tool")
+			}
+		}
+		return requested, nil
 	}
 	for _, model := range adapter.Catalog(s.pool) {
-		if model.Feature == feature && model.AliasOf == "" && (feature != 0 || model.Default) {
+		if model.CustomAppID == "" && model.Feature == feature && model.FormatOption == 0 && model.AliasOf == "" && (feature != 0 || model.Default) {
 			return model.ID, nil
 		}
 	}
@@ -289,6 +306,7 @@ func imagePart(value string) (gin.H, error) {
 		if !found || !isBase64 {
 			return nil, fmt.Errorf("image URL must be a base64 data: URL or an http(s) URL")
 		}
+		mimeType, _, _ = strings.Cut(mimeType, ";")
 		return gin.H{"inlineData": gin.H{"mimeType": mimeType, "data": data}}, nil
 	}
 	parsed, err := url.Parse(value)
@@ -422,8 +440,12 @@ func startResearch(s *server, c *gin.Context, args arguments) gin.H {
 	if err != nil {
 		return toolError("%v", err)
 	}
+	body := gin.H{"model": model, "input": query, "background": true, "store": true}
+	if effort := args.str("reasoning_effort"); effort != "" {
+		body["reasoning"] = gin.H{"effort": effort}
+	}
 	var research map[string]any
-	if err := s.call(c, http.MethodPost, "/v1/responses", gin.H{"model": model, "input": query, "background": true, "store": true}, &research); err != nil {
+	if err := s.call(c, http.MethodPost, "/v1/responses", body, &research); err != nil {
 		return toolError("Deep Research failed to start: %v", err)
 	}
 	return researchResult(research)

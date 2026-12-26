@@ -10,12 +10,19 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/app"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/chromeauth"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginabi"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginapi"
 )
 
 type HostCallFunc func(method string, payload []byte) ([]byte, error)
+
+type browserCacheEntry struct {
+	key       chromeauth.BrowserDetectionOptions
+	status    chromeauth.BrowserStatus
+	expiresAt time.Time
+}
 
 type Plugin struct {
 	mu             sync.RWMutex
@@ -29,6 +36,8 @@ type Plugin struct {
 	loginStateMu   sync.Mutex
 	loginStates    map[string]*loginSessionState
 	chromeLogin    sync.Mutex
+	browserCacheMu sync.Mutex
+	browserCache   *browserCacheEntry
 	serviceStopped atomic.Bool
 	lastRegisterNs atomic.Int64
 	rrCursor       atomic.Uint64
@@ -38,6 +47,8 @@ type loginSessionState struct {
 	CreatedAt       time.Time
 	InitialAccounts map[string]struct{}
 	Provider        string
+	BrowserEngine   string
+	FallbackReason  string
 	Done            bool
 	AccountID       string
 	Email           string
@@ -58,6 +69,35 @@ func (p *Plugin) SetHostCall(fn HostCallFunc) {
 	p.mu.Lock()
 	p.hostCall = fn
 	p.mu.Unlock()
+}
+
+func (p *Plugin) AppConfig() config.Config {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.appCfg
+}
+
+func (p *Plugin) baseContext() context.Context {
+	p.mu.RLock()
+	ctx := p.ctx
+	p.mu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (p *Plugin) hasHostCall() bool {
+	p.mu.RLock()
+	fn := p.hostCall
+	p.mu.RUnlock()
+	return fn != nil
+}
+
+func (p *Plugin) invalidateBrowserCache() {
+	p.browserCacheMu.Lock()
+	p.browserCache = nil
+	p.browserCacheMu.Unlock()
 }
 
 func (p *Plugin) Runtime() (*app.PluginRuntime, error) {
@@ -293,8 +333,8 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 				{
 					Name:        "first_event_hedge",
 					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "auto",
-					Description: "First-event backup hedge mode (auto, off, or positive duration/seconds)",
+					Default:     config.Defaults["FIRST_EVENT_HEDGE"],
+					Description: "First-event backup hedge mode (off, auto, or positive duration/seconds)",
 				},
 				{
 					Name:        "first_event_hedge_models",
@@ -303,10 +343,102 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Description: "Comma-separated model IDs eligible for first-event backup hedging",
 				},
 				{
+					Name:        "first_event_timeout",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     config.Defaults["FIRST_EVENT_TIMEOUT"],
+					Description: "Per-attempt timeout waiting for the first upstream event (off or positive seconds)",
+				},
+				{
+					Name:        "max_account_switches",
+					Type:        pluginapi.ConfigFieldTypeInteger,
+					Default:     -1,
+					Description: "Maximum account switches per request for non-quota failures (-1 tries all available accounts)",
+				},
+				{
+					Name:        "max_quota_switches",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     config.Defaults["MAX_QUOTA_SWITCHES"],
+					Description: "Maximum account switches per request on quota exhaustion (off, 0, or positive integer)",
+				},
+				{
+					Name:        "account_switch_interval",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     config.Defaults["ACCOUNT_SWITCH_INTERVAL"],
+					Description: "Minimum delay before switching accounts within a request (off or positive seconds)",
+				},
+				{
+					Name:        "task_thinking",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     false,
+					Description: "Expose chat thinking levels on -task models and allow explicit thinking level selection",
+				},
+				{
 					Name:        "hidden_models",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     config.Defaults["HIDDEN_MODELS"],
 					Description: "Comma-separated model IDs (or predefined-gems) hidden from public API; set empty string to expose all",
+				},
+				{
+					Name:        "login_browser",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     "auto",
+					EnumValues:  []string{"auto", "camoufox", "chrome"},
+					Description: "Local login browser strategy: auto (prefer installed Camoufox for fingerprint isolation, fallback to Chrome), camoufox, or chrome (never auto-downloads binaries)",
+				},
+				{
+					Name:        "camoufox_path",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "Optional path to a locally installed Camoufox executable or macOS Camoufox.app bundle",
+				},
+				{
+					Name:        "chrome_path",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "Optional path to a locally installed Chrome / Chromium / Edge / Brave executable",
+				},
+				{
+					Name:        "model_mapping",
+					Type:        pluginapi.ConfigFieldTypeObject,
+					Default:     map[string]string{},
+					Description: "Custom model alias map (YAML/JSON map or comma-separated alias:target string)",
+				},
+				{
+					Name:        "model_prefix",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "gemini-web/",
+					Description: "Model routing prefix for explicit Gemini Web routing",
+				},
+				{
+					Name:        "account_cooldown",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "2m",
+					Description: "Default cooldown duration after rate limit or transient account failure",
+				},
+				{
+					Name:        "session_ttl",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "30m",
+					Description: "Duration to pin multi-turn conversation sessions to the same account",
+				},
+				{
+					Name:        "init_timeout",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "20s",
+					Description: "Timeout for initial account handshake and model catalog fetch",
+				},
+				{
+					Name:        "log_level",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     "info",
+					EnumValues:  []string{"debug", "info", "warn", "error"},
+					Description: "Internal plugin runtime log level",
+				},
+				{
+					Name:        "log_file",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     false,
+					Description: "Write rotating gemini-web2api.log file inside data_dir",
 				},
 			},
 		},
@@ -346,26 +478,47 @@ func (p *Plugin) applyConfig(configYAML []byte) error {
 	if err != nil {
 		return err
 	}
+	p.invalidateBrowserCache()
+
 	p.mu.Lock()
+	prevRT := p.runtime
+	dirChanged := prevRT != nil && (prevRT.DataDir != dataDir || prevRT.AuthDir != pcfg.AccountsDir)
 	p.pluginCfg = pcfg
 	p.appCfg = cfg
 	p.dataDir = dataDir
 	p.lastRegisterNs.Store(time.Now().UnixNano())
 	p.serviceStopped.Store(false)
-	rt := p.runtime
+
+	var oldRT *app.PluginRuntime
+	if dirChanged {
+		oldRT = prevRT
+		p.runtime = nil
+		prevRT = nil
+	}
+	rt := prevRT
 	created := false
 	if rt == nil {
 		rt, err = app.NewPluginRuntime(p.ctx, cfg, dataDir, boolOrDefault(pcfg.AutoStart, true), boolOrDefault(pcfg.GuestEnabled, true))
 		if err != nil {
 			p.mu.Unlock()
+			if oldRT != nil {
+				_ = oldRT.Close()
+			}
 			return err
 		}
 		p.runtime = rt
 		created = true
 	}
 	p.mu.Unlock()
+
+	if oldRT != nil {
+		_ = oldRT.Close()
+	}
 	if !created && rt != nil {
 		rt.ApplyConfig(cfg, boolOrDefault(pcfg.GuestEnabled, true))
+		if rt.Accounts != nil {
+			rt.Accounts.Resume(boolOrDefault(pcfg.GuestEnabled, true))
+		}
 	}
 	if boolOrDefault(pcfg.SyncAuthFiles, true) && rt != nil {
 		p.setHostAuthFilesDisabled(rt, false)
@@ -379,6 +532,9 @@ func (p *Plugin) handleQuiesce() (any, error) {
 	rt := p.runtime
 	syncAuth := boolOrDefault(p.pluginCfg.SyncAuthFiles, true)
 	p.mu.RUnlock()
+	if rt != nil && rt.Accounts != nil {
+		rt.Accounts.Pause()
+	}
 	if syncAuth {
 		p.setHostAuthFilesDisabled(rt, true)
 	}
@@ -397,6 +553,7 @@ func (p *Plugin) handleShutdown() (any, error) {
 	p.loginStateMu.Lock()
 	clear(p.loginStates)
 	p.loginStateMu.Unlock()
+	p.invalidateBrowserCache()
 	if syncAuth {
 		p.setHostAuthFilesDisabled(rt, true)
 	}

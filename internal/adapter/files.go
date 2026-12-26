@@ -32,7 +32,7 @@ import (
 )
 
 // fileUploadLimit 是单个上传文件的最大字节数
-const fileUploadLimit = 2 << 30
+var fileUploadLimit int64 = 2 << 30
 
 // geminiFileTTL 是 Gemini Files API 上传文件的保留时长
 const geminiFileTTL = 48 * time.Hour
@@ -470,7 +470,7 @@ func geminiFileObject(c *gin.Context, file requestdb.StoredFile) gin.H {
 	return object
 }
 
-// RequestBaseURL 返回客户端访问本服务所用的协议与主机
+// RequestBaseURL 返回客户端访问本服务所用的协议、主机与反向代理的子路径前缀（X-Forwarded-Prefix）
 func RequestBaseURL(c *gin.Context) string {
 	scheme := "http"
 	if c.Request.TLS != nil {
@@ -483,7 +483,8 @@ func RequestBaseURL(c *gin.Context) string {
 	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Host"), ",")[0]); forwarded != "" {
 		host = forwarded
 	}
-	return scheme + "://" + host
+	prefix := strings.TrimRight(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Prefix"), ",")[0]), "/")
+	return scheme + "://" + host + prefix
 }
 
 // writeGeminiFileNotFound 与官方一样以 403 PERMISSION_DENIED 返回不存在的文件
@@ -501,10 +502,12 @@ var geminiFileID = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 
 // pendingUpload 是 Gemini 断点续传上传会话
 type pendingUpload struct {
+	mu        sync.Mutex
 	file      requestdb.StoredFile
 	temporary string
 	size      int64
 	expected  int64
+	closed    bool
 	created   time.Time
 }
 
@@ -630,17 +633,38 @@ func startGeminiUpload(c *gin.Context, store *requestdb.Store) {
 		return
 	}
 	temporary.Close()
-	expected, _ := strconv.ParseInt(c.GetHeader("X-Goog-Upload-Header-Content-Length"), 10, 64)
+	var expected int64
+	if rawExpected := strings.TrimSpace(c.GetHeader("X-Goog-Upload-Header-Content-Length")); rawExpected != "" {
+		parsed, parseErr := strconv.ParseInt(rawExpected, 10, 64)
+		if parseErr != nil || parsed < 0 {
+			_ = os.Remove(temporary.Name())
+			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid X-Goog-Upload-Header-Content-Length")
+			return
+		}
+		if parsed > fileUploadLimit {
+			_ = os.Remove(temporary.Name())
+			writeGeminiError(c, http.StatusRequestEntityTooLarge, "INVALID_ARGUMENT", "upload exceeds maximum file size")
+			return
+		}
+		expected = parsed
+	}
 	uploadID := randomID("", 32, false)
+	var expired []*pendingUpload
 	geminiUploads.Lock()
 	for id, session := range geminiUploads.sessions {
 		if time.Since(session.created) > 7*24*time.Hour {
-			_ = os.Remove(session.temporary)
 			delete(geminiUploads.sessions, id)
+			expired = append(expired, session)
 		}
 	}
 	geminiUploads.sessions[uploadID] = &pendingUpload{file: record, temporary: temporary.Name(), expected: expected, created: time.Now()}
 	geminiUploads.Unlock()
+	for _, session := range expired {
+		session.mu.Lock()
+		session.closed = true
+		_ = os.Remove(session.temporary)
+		session.mu.Unlock()
+	}
 	c.Header("X-Goog-Upload-URL", RequestBaseURL(c)+"/upload/v1beta/files?upload_id="+url.QueryEscape(uploadID)+"&upload_protocol=resumable")
 	c.Header("X-Goog-Upload-Status", "active")
 	c.Header("X-Goog-Upload-Chunk-Granularity", "8388608")
@@ -666,6 +690,12 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 		writeGeminiError(c, http.StatusNotFound, "NOT_FOUND", "upload session was not found")
 		return
 	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.closed {
+		writeGeminiError(c, http.StatusNotFound, "NOT_FOUND", "upload session was not found")
+		return
+	}
 	commands := map[string]bool{}
 	for _, command := range strings.Split(c.GetHeader("X-Goog-Upload-Command"), ",") {
 		commands[strings.ToLower(strings.TrimSpace(command))] = true
@@ -677,6 +707,7 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 		return
 	}
 	if commands["cancel"] {
+		session.closed = true
 		geminiUploads.Lock()
 		delete(geminiUploads.sessions, uploadID)
 		geminiUploads.Unlock()
@@ -690,14 +721,27 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", fmt.Sprintf("upload offset %s does not match received size %d", offset, session.size))
 			return
 		}
+		remaining := fileUploadLimit - session.size
+		if remaining < 0 {
+			remaining = 0
+		}
 		output, err := os.OpenFile(session.temporary, os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			writeGeminiError(c, http.StatusInternalServerError, "INTERNAL", err.Error())
 			return
 		}
-		written, copyErr := io.Copy(output, c.Request.Body)
+		written, copyErr := io.Copy(output, io.LimitReader(c.Request.Body, remaining+1))
 		output.Close()
 		session.size += written
+		if session.size > fileUploadLimit {
+			session.closed = true
+			geminiUploads.Lock()
+			delete(geminiUploads.sessions, uploadID)
+			geminiUploads.Unlock()
+			_ = os.Remove(session.temporary)
+			writeGeminiError(c, http.StatusRequestEntityTooLarge, "INVALID_ARGUMENT", "upload exceeds maximum file size")
+			return
+		}
 		if copyErr != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", copyErr.Error())
 			return
@@ -709,6 +753,7 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 		c.Status(http.StatusOK)
 		return
 	}
+	session.closed = true
 	geminiUploads.Lock()
 	delete(geminiUploads.sessions, uploadID)
 	geminiUploads.Unlock()

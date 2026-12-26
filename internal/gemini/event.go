@@ -1,5 +1,7 @@
 package gemini
 
+import "errors"
+
 // EventKind 表示规范化协议事件类型
 type EventKind string
 
@@ -11,6 +13,7 @@ const (
 	EventCitations     EventKind = "citations"
 	EventMedia         EventKind = "media"
 	EventImageProgress EventKind = "image_progress"
+	EventMCPTool       EventKind = "mcp_tool"
 	EventMetadata      EventKind = "metadata"
 	EventError         EventKind = "error"
 	EventDone          EventKind = "done"
@@ -54,6 +57,17 @@ type Usage struct {
 // OutputTokens 返回包含可见思考的输出 token 数
 func (u Usage) OutputTokens() int {
 	return u.CompletionTokens + u.ThoughtTokens
+}
+
+// MCPToolCall 记录官网自定义应用回调本机 MCP 服务的一次完整工具执行
+type MCPToolCall struct {
+	ID          string `json:"id"`
+	ServerLabel string `json:"server_label"`
+	Name        string `json:"name"`
+	Arguments   string `json:"arguments"`
+	Output      string `json:"output"`
+	IsError     bool   `json:"is_error,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
 }
 
 // EventMetadataData 表示页面协议返回的附加元数据
@@ -107,6 +121,22 @@ type ProtocolError struct {
 	Message    string
 	Retryable  bool
 	Cause      error
+	// FailureSource 记录固定失败回复的命中来源（如 stream:flag、stream:text、stream:flag+text、report:text）
+	FailureSource string
+}
+
+// FailureOrigin 返回该协议错误对应的失败命中来源，供日志与请求账本统计
+func (e *ProtocolError) FailureOrigin() string {
+	return e.FailureSource
+}
+
+// FailureSource 返回错误携带的固定失败回复命中来源，未携带时为空
+func FailureSource(err error) string {
+	var protocolErr *ProtocolError
+	if errors.As(err, &protocolErr) {
+		return protocolErr.FailureSource
+	}
+	return ""
 }
 
 // Error 返回适合日志和公开错误映射的描述

@@ -545,27 +545,40 @@
   <div class="glass-card">
     <div class="section-header">
       <h2 class="section-title">添加 / 登录 Google Gemini Web 账户</h2>
-      <span style="font-size:12px; color:var(--muted);">支持本机 Chrome 独立窗口登录（自动关闭并入库）或粘贴 Cookie 导入</span>
+      <span style="font-size:12px; color:var(--muted);">优先检测本机 Camoufox 做硬件与指纹隔离（绝不自动下载），未安装时自动回退本机 Chrome 独立窗口</span>
     </div>
 
     <div class="login-grid">
       <div class="method-panel recommended">
         <div>
           <div class="method-title">
-            <span>方式一：本机 Chrome 独立窗口一键登录</span>
-            <span class="badge success">推荐 · 自动提取无需手抓包</span>
+            <span>方式一：本机隔离浏览器一键登录</span>
+            <span id="browserEngineBadge" class="badge accent">检测浏览器环境中...</span>
           </div>
           <div id="chromeLoginHint" class="method-desc">
-            将启动隔离的本机 Chrome 无痕窗口（使用独立临时目录，不读取本机已有浏览器数据），您在窗口中登录 Google 账号后插件会自动提取凭证并关闭窗口。
+            自动优先检测本机已安装的 <strong>Camoufox</strong>（按账号持久化独立硬件/Canvas/WebGL/Audio/字体/时区指纹），未安装时自动回退到本机 Chrome 临时隔离窗口。插件严格遵守 CPA 规范，不会自动下载任何浏览器二进制。
           </div>
-          <div style="margin-bottom: 12px;">
-            <label class="field-label" for="chromeLoginProxy">登录专属单账户代理（可选，留空则使用全局或直连）</label>
-            <input type="text" id="chromeLoginProxy" placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="width:100%;" />
+          <div id="browserDetectionDetail" style="font-size:11px; color:var(--muted); background:rgba(9,14,26,0.45); border:1px solid var(--glass-border); border-radius:8px; padding:8px 10px; margin-bottom:10px; line-height:1.55;">
+            正在检测本机 Camoufox / Chrome 状态...
+          </div>
+          <div class="row" style="margin-bottom: 12px;">
+            <div style="flex:1; min-width:210px;">
+              <label class="field-label" for="chromeLoginProxy">登录专属单账户代理（可选，留空则使用全局或直连）</label>
+              <input type="text" id="chromeLoginProxy" placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="width:100%;" />
+            </div>
+            <div style="width:170px;">
+              <label class="field-label" for="loginBrowserMode">本次登录引擎</label>
+              <select id="loginBrowserMode" style="width:100%;" onchange="updateLoginBrowserControls()">
+                <option value="auto">自动 (Camoufox 优先)</option>
+                <option value="camoufox">仅 Camoufox</option>
+                <option value="chrome">仅本机 Chrome</option>
+              </select>
+            </div>
           </div>
         </div>
         <div class="row" style="margin-top:4px;">
           <button id="chromeLoginBtn" class="success" onclick="loginWithChromeBrowser()" style="width:100%; padding:10px 16px; font-weight:600;">
-            🌐 启动本机 Chrome 无痕登录
+            🦊 启动本机隔离浏览器登录
           </button>
         </div>
       </div>
@@ -652,6 +665,7 @@
 let lastRejectedKey = null;
 let latestAccounts = [];
 let latestCooldowns = [];
+let latestBrowserStatus = null;
 let editingProxyAccountId = null;
 let editingProxyDraft = '';
 let toastTimer = null;
@@ -835,6 +849,21 @@ async function loadStatus() {
 
     document.getElementById('statAccounts').textContent = (counts.ready || 0) + ' / ' + (counts.total || 0);
     document.getElementById('statModels').textContent = data.models_count || 0;
+    latestBrowserStatus = data.browser || {
+      preferred: 'auto',
+      selected_engine: data.camoufox_available ? 'camoufox' : (data.chrome_available ? 'chrome' : ''),
+      camoufox_available: Boolean(data.camoufox_available),
+      camoufox_binary: data.camoufox_binary || '',
+      camoufox_version: data.camoufox_version || '',
+      chrome_available: Boolean(data.chrome_available),
+      chrome_binary: data.chrome_binary || '',
+      isolation_level: data.camoufox_available ? 'camoufox-fingerprint' : (data.chrome_available ? 'chrome-profile-only' : 'none')
+    };
+    const modeSel = document.getElementById('loginBrowserMode');
+    if (modeSel && !modeSel.dataset.userEdited && latestBrowserStatus.preferred) {
+      modeSel.value = latestBrowserStatus.preferred;
+    }
+    updateLoginBrowserControls();
 
     latestAccounts = data.accounts || [];
     latestCooldowns = deduplicateCooldowns(data.cooldowns || []);
@@ -902,10 +931,68 @@ function formatCooldownRemaining(untilStr) {
   return '剩余 ' + s + '秒';
 }
 
+function updateLoginBrowserControls() {
+  const badge = document.getElementById('browserEngineBadge');
+  const detail = document.getElementById('browserDetectionDetail');
+  const btn = document.getElementById('chromeLoginBtn');
+  const sel = document.getElementById('loginBrowserMode');
+  const st = latestBrowserStatus;
+  if (!st) return;
+
+  const mode = sel ? sel.value : (st.preferred || 'auto');
+  let active = '';
+  if (mode === 'camoufox') {
+    active = st.camoufox_available ? 'camoufox' : '';
+  } else if (mode === 'chrome') {
+    active = st.chrome_available ? 'chrome' : '';
+  } else {
+    active = st.camoufox_available ? 'camoufox' : (st.chrome_available ? 'chrome' : '');
+  }
+
+  if (badge) {
+    if (active === 'camoufox') {
+      badge.textContent = '🦊 Camoufox 强特征隔离' + (st.camoufox_version ? (' · v' + st.camoufox_version) : '');
+      badge.className = 'badge success';
+    } else if (active === 'chrome') {
+      badge.textContent = st.camoufox_available ? '🌐 Chrome 临时隔离窗口' : '🌐 Chrome 回退模式 (未检出 Camoufox)';
+      badge.className = 'badge warning';
+    } else {
+      badge.textContent = '未检测到可用本地浏览器';
+      badge.className = 'badge danger';
+    }
+  }
+
+  if (detail) {
+    const camouLine = st.camoufox_available
+      ? '<span style="color:#34d399;">✓ Camoufox 已就绪</span>' + (st.camoufox_version ? (' (' + escapeHtml(st.camoufox_version) + ')') : '') + ' · <code>' + escapeHtml(st.camoufox_binary) + '</code>'
+      : '<span style="color:var(--muted);">○ 未检测到 Camoufox（可自行安装至 /Applications、~/runtime/camoufox 或设置 CAMOUFOX_PATH，不自动下载）</span>';
+    const chromeLine = st.chrome_available
+      ? '<span style="color:#93c5fd;">✓ Chrome 回退就绪</span> · <code>' + escapeHtml(st.chrome_binary) + '</code>'
+      : '<span style="color:var(--muted);">○ 未检测到 Chrome / Edge / Brave</span>';
+    detail.innerHTML = '<div>' + camouLine + '</div><div>' + chromeLine + '</div>';
+  }
+
+  if (btn && !btn.dataset.busy) {
+    if (active === 'camoufox') {
+      btn.textContent = '🦊 启动本机 Camoufox 环境隔离登录';
+      btn.className = 'success';
+      btn.disabled = false;
+    } else if (active === 'chrome') {
+      btn.textContent = '🌐 启动本机 Chrome 临时隔离登录';
+      btn.className = 'success';
+      btn.disabled = false;
+    } else {
+      btn.textContent = '未检测到可用浏览器（请使用右侧 Cookie 导入）';
+      btn.className = 'secondary';
+      btn.disabled = true;
+    }
+  }
+}
+
 function renderAccounts(accounts, cooldowns) {
   const tbody = document.getElementById('accountsBody');
   if (!accounts.length) {
-    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:26px;">暂无已导入账户（当前可自动使用访客会话），请使用上方「启动 Chrome 无痕窗口登录」或粘贴 Cookie 导入</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:26px;">暂无已导入账户（当前可自动使用访客会话），请使用上方「启动本机隔离浏览器登录」或粘贴 Cookie 导入</td></tr>';
     return;
   }
   const cdByAccount = new Map();
@@ -974,16 +1061,20 @@ function renderAccounts(accounts, cooldowns) {
     const ctxText = acc.context_window ? (' (' + Math.round(acc.context_window / 1024) + 'K)') : '';
     const emailSub = (acc.email && acc.email !== acc.id) ? ('<div style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.email) + '</div>') : '';
 
+    const sourceBadge = acc.fingerprint_isolated
+      ? '<span class="badge success" style="font-size:10px; padding:1px 7px;" title="已为该账户持久化独立 Camoufox 硬件与环境指纹，重登自动复用">🦊 Camoufox 隔离</span>'
+      : '<span style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.source || 'cookie') + '</span>';
+
     return '<tr>' +
       '<td><strong style="color:#fff;">' + escapeHtml(acc.id) + '</strong>' + emailSub + '</td>' +
       '<td><span class="badge ' + badgeClass + '"><span class="status-dot"></span>' + escapeHtml(acc.state) + '</span></td>' +
-      '<td><span class="badge ' + tierBadgeClass + '">' + escapeHtml(acc.benefit_tier || 'FREE') + '</span> <span style="font-size:11px; color:var(--muted);">' + escapeHtml(acc.source || 'cookie') + '</span></td>' +
+      '<td><span class="badge ' + tierBadgeClass + '">' + escapeHtml(acc.benefit_tier || 'FREE') + '</span> ' + sourceBadge + '</td>' +
       '<td style="font-weight:600;">' + (acc.models ? acc.models.length : 0) + escapeHtml(ctxText) + '</td>' +
       '<td>' + proxyCell + '</td>' +
       '<td>' + detailHtml + '</td>' +
       '<td><div style="display:flex; gap:6px; flex-wrap:nowrap; align-items:center;">' +
         clearCooldownBtn +
-        '<button class="sm" onclick="reloginAccount(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">无痕重登</button>' +
+        '<button class="sm" onclick="reloginAccount(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">隔离重登</button>' +
         '<button class="secondary sm" onclick="refreshAccount(\'' + escapeJs(acc.id) + '\')">重新验证</button>' +
         '<button class="secondary sm" onclick="toggleAccount(\'' + escapeJs(acc.id) + '\', ' + (!acc.enabled) + ')">' + (acc.enabled ? '禁用' : '启用') + '</button>' +
         '<button class="danger sm" onclick="deleteAccount(\'' + escapeJs(acc.id) + '\')">删除</button>' +
@@ -1137,33 +1228,43 @@ async function stopGuestSession() {
 async function loginWithChromeBrowser() {
   const btn = document.getElementById('chromeLoginBtn');
   const proxyInput = document.getElementById('chromeLoginProxy');
+  const modeSel = document.getElementById('loginBrowserMode');
   const proxy = proxyInput ? proxyInput.value.trim() : '';
+  const browser = modeSel ? modeSel.value : 'auto';
+  if (modeSel) modeSel.dataset.userEdited = '1';
   if (btn) {
+    btn.dataset.busy = '1';
     btn.disabled = true;
-    btn.textContent = '正在等待 Chrome 窗口完成登录...';
+    btn.textContent = '正在等待隔离浏览器窗口完成登录...';
   }
   try {
-    showToast('已启动本机 Chrome 独立窗口，请登录 Google 账号并进入 Gemini Web，完成后窗口将自动关闭...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/login-browser', 'POST', { proxy });
+    showToast('正在启动本机隔离浏览器（Camoufox 优先，缺失时自动回退 Chrome），请登录 Google 账号并进入 Gemini Web...', false);
+    const res = await apiCall('/v0/management/gemini-web2api/accounts/login-browser', 'POST', { proxy, browser });
     const accId = res.account ? res.account.id : '';
-    showToast('Chrome 登录成功，已自动导入账户: ' + accId, false);
+    const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox（环境特征已隔离）' : 'Chrome 临时隔离窗口';
+    const fallbackNote = (res.browser && res.browser.fallback_from) ? '（Camoufox 启动异常已自动回退）' : '';
+    showToast(engine + ' 登录成功' + fallbackNote + '，已自动导入账户: ' + accId, false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast('Chrome 登录未完成: ' + e.message, true);
+    showToast('隔离浏览器登录未完成: ' + e.message, true);
   } finally {
     if (btn) {
+      delete btn.dataset.busy;
       btn.disabled = false;
-      btn.textContent = '🌐 启动本机 Chrome 无痕登录';
     }
+    updateLoginBrowserControls();
   }
 }
 
 async function reloginAccount(id, proxy) {
+  const modeSel = document.getElementById('loginBrowserMode');
+  const browser = modeSel ? modeSel.value : 'auto';
   try {
-    showToast('已为账户 ' + id + ' 启动本机 Chrome 独立窗口，请使用该谷歌账号完成登录...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/relogin', 'POST', { account_id: id, proxy: proxy || '' });
-    showToast('账户 ' + (res.account ? res.account.id : id) + ' 重新登录并更新成功！', false);
+    showToast('已为账户 ' + id + ' 启动隔离浏览器（如启用 Camoufox 将自动复用该账户的固定硬件指纹）...', false);
+    const res = await apiCall('/v0/management/gemini-web2api/accounts/relogin', 'POST', { account_id: id, proxy: proxy || '', browser });
+    const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox' : 'Chrome';
+    showToast('账户 ' + (res.account ? res.account.id : id) + ' 通过 ' + engine + ' 重新登录并更新成功！', false);
     await loadStatus();
     loadLogs();
   } catch (e) {
@@ -1281,11 +1382,14 @@ async function loadLogs() {
     }
     box.innerHTML = logs.slice(-80).reverse().map(l => {
       const lvl = String(l.level || 'INFO').toUpperCase();
+      const fieldsText = Array.isArray(l.fields) && l.fields.length
+        ? ' | ' + l.fields.map(f => (f && f.key ? (f.key + '=' + f.value) : (f ? f.value : ''))).filter(Boolean).join(' | ')
+        : '';
       return '<div class="log-line">' +
         '<span class="log-time">' + escapeHtml(formatLogTime(l.time)) + '</span>' +
         '<span class="log-lvl ' + escapeHtml(lvl) + '">' + escapeHtml(lvl) + '</span>' +
         '<span class="log-src">[' + escapeHtml(l.source || 'service') + ']</span>' +
-        '<span class="log-msg">' + escapeHtml(l.message || '') + '</span>' +
+        '<span class="log-msg">' + escapeHtml((l.message || '') + fieldsText) + '</span>' +
       '</div>';
     }).join('');
   } catch (_) {}

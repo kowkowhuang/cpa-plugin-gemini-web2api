@@ -46,8 +46,13 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	if !strings.Contains(string(regJSON), `"Name":"gemini-web2api"`) {
 		t.Fatalf("unexpected registration metadata: %s", string(regJSON))
 	}
-	if !strings.Contains(string(regJSON), `"Version":"1.0.12"`) || !strings.Contains(string(regJSON), `"continue_session"`) || !strings.Contains(string(regJSON), `"hidden_models"`) {
-		t.Fatalf("expected version 1.0.12, continue_session and hidden_models config fields: %s", string(regJSON))
+	if !strings.Contains(string(regJSON), `"Version":"1.1.1"`) ||
+		!strings.Contains(string(regJSON), `"continue_session"`) ||
+		!strings.Contains(string(regJSON), `"hidden_models"`) ||
+		!strings.Contains(string(regJSON), `"login_browser"`) ||
+		!strings.Contains(string(regJSON), `"camoufox_path"`) ||
+		!strings.Contains(string(regJSON), `"chrome_path"`) {
+		t.Fatalf("expected version 1.1.1 and browser isolation config fields: %s", string(regJSON))
 	}
 	if !strings.Contains(string(regJSON), `"executor":true`) || !strings.Contains(string(regJSON), `"auth_provider":true`) {
 		t.Fatalf("missing expected capabilities: %s", string(regJSON))
@@ -186,7 +191,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("management.handle UI failed: %v", err)
 	}
 	uiResp := uiRes.(pluginapi.ManagementResponse)
-	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiResp.Body), "启动本机 Chrome 无痕登录") {
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiResp.Body), "启动本机隔离浏览器登录") || !strings.Contains(string(uiResp.Body), "loginBrowserMode") {
 		t.Fatalf("unexpected UI response: status=%d len=%d", uiResp.StatusCode, len(uiResp.Body))
 	}
 
@@ -213,8 +218,33 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("management.handle status failed: %v", err)
 	}
 	statusResp := statusRes.(pluginapi.ManagementResponse)
-	if statusResp.StatusCode != http.StatusOK || !strings.Contains(string(statusResp.Body), `"routing_strategy":"round-robin"`) || !strings.Contains(string(statusResp.Body), `"chrome_available"`) {
+	if statusResp.StatusCode != http.StatusOK ||
+		!strings.Contains(string(statusResp.Body), `"routing_strategy":"round-robin"`) ||
+		!strings.Contains(string(statusResp.Body), `"chrome_available"`) ||
+		!strings.Contains(string(statusResp.Body), `"camoufox_available"`) ||
+		!strings.Contains(string(statusResp.Body), `"isolation_level"`) {
 		t.Fatalf("unexpected status response: %s", string(statusResp.Body))
+	}
+
+	// Reconfigure with login_browser: chrome and verify status reflects chrome preference.
+	reconfChromeYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nlogin_browser: chrome\n")
+	reconfChromeReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    reconfChromeYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, reconfChromeReq); err != nil {
+		t.Fatalf("plugin.reconfigure login_browser=chrome failed: %v", err)
+	}
+	statusChromeRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
+	if err != nil {
+		t.Fatalf("status after reconfigure failed: %v", err)
+	}
+	if !strings.Contains(string(statusChromeRes.(pluginapi.ManagementResponse).Body), `"preferred":"chrome"`) {
+		t.Fatalf("expected preferred=chrome in status response, got: %s", string(statusChromeRes.(pluginapi.ManagementResponse).Body))
+	}
+	// Restore default auto mode for subsequent checks.
+	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, regReq); err != nil {
+		t.Fatalf("restore plugin.reconfigure failed: %v", err)
 	}
 
 	t.Setenv("GEMINI_WEB2API_NO_AUTO_BROWSER", "1")
@@ -225,6 +255,12 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	startResp := startRes.(pluginapi.AuthLoginStartResponse)
 	if startResp.URL != "http://127.0.0.1:8317/v0/resource/plugins/gemini-web2api/accounts" {
 		t.Fatalf("expected valid full URL in AuthLoginStartResponse, got %q", startResp.URL)
+	}
+	if _, ok := startResp.Metadata["camoufox_available"]; !ok {
+		t.Fatalf("expected camoufox_available in AuthLoginStartResponse.Metadata, got %+v", startResp.Metadata)
+	}
+	if _, ok := startResp.Metadata["isolation_level"]; !ok {
+		t.Fatalf("expected isolation_level in AuthLoginStartResponse.Metadata, got %+v", startResp.Metadata)
 	}
 
 	// 7. executor.identifier & executor.count_tokens
@@ -913,6 +949,325 @@ func TestExecutorStreamInjectsChatIncludeUsage(t *testing.T) {
 				t.Fatalf("did not expect stream_options in body, got %s", string(gotBody))
 			}
 		})
+	}
+}
+
+func TestParsePluginConfigModelMappingFormatsAndErrors(t *testing.T) {
+	// YAML map syntax matching README documentation
+	yamlMap := []byte("model_mapping:\n  my-gemini: gemini-4-carbon\n  fast: gemini-3.8-flash\n")
+	pcfg, cfg, _, err := cpa.ParsePluginConfig(yamlMap)
+	if err != nil {
+		t.Fatalf("ParsePluginConfig YAML map failed: %v", err)
+	}
+	if cfg.ModelMapping["my-gemini"] != "gemini-4-carbon" || cfg.ModelMapping["fast"] != "gemini-3.8-flash" {
+		t.Fatalf("unexpected YAML map model_mapping: %+v (pcfg=%+v)", cfg.ModelMapping, pcfg.ModelMapping)
+	}
+
+	// Legacy comma-separated string syntax
+	yamlStr := []byte("model_mapping: \"my-gemini:gemini-4-carbon,fast:gemini-3.8-flash\"\n")
+	_, cfgStr, _, err := cpa.ParsePluginConfig(yamlStr)
+	if err != nil {
+		t.Fatalf("ParsePluginConfig string failed: %v", err)
+	}
+	if cfgStr.ModelMapping["my-gemini"] != "gemini-4-carbon" || cfgStr.ModelMapping["fast"] != "gemini-3.8-flash" {
+		t.Fatalf("unexpected string model_mapping: %+v", cfgStr.ModelMapping)
+	}
+
+	// JSON object syntax
+	jsonObj := []byte(`{"model_mapping":{"alias-a":"gemini-4-argon"}}`)
+	_, cfgJSON, _, err := cpa.ParsePluginConfig(jsonObj)
+	if err != nil {
+		t.Fatalf("ParsePluginConfig JSON map failed: %v", err)
+	}
+	if cfgJSON.ModelMapping["alias-a"] != "gemini-4-argon" {
+		t.Fatalf("unexpected JSON map model_mapping: %+v", cfgJSON.ModelMapping)
+	}
+
+	// Invalid YAML/JSON must return error instead of silently falling back to zero config
+	if _, _, _, err := cpa.ParsePluginConfig([]byte("model_mapping: [1, 2, 3]\n")); err == nil {
+		t.Fatalf("expected invalid model_mapping type to return error")
+	}
+	if _, _, _, err := cpa.ParsePluginConfig([]byte("not: [valid: yaml")); err == nil {
+		t.Fatalf("expected malformed YAML to return error")
+	}
+}
+
+func TestSchedulerFillFirstConcurrencyAndShortCooldownReject(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
+	}()
+
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\nrouting_strategy: fill-first\nper_account_concurrency: 2\naccount_order: acc1@example.com,acc2@example.com\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+
+	c1, err := gemini.NewClient(gemini.AccountSource{ID: "acc1@example.com", Concurrency: 2}, "", false)
+	if err != nil {
+		t.Fatalf("NewClient acc1: %v", err)
+	}
+	c2, err := gemini.NewClient(gemini.AccountSource{ID: "acc2@example.com", Concurrency: 2}, "", false)
+	if err != nil {
+		t.Fatalf("NewClient acc2: %v", err)
+	}
+	rt.Pool.Add(c1, "acc1@example.com")
+	rt.Pool.Add(c2, "acc2@example.com")
+
+	candidates := []pluginapi.SchedulerAuthCandidate{
+		{ID: "gemini-web2api-acc1.json", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc1@example.com"}},
+		{ID: "gemini-web2api-acc2.json", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc2@example.com"}},
+	}
+	pick := func() pluginapi.SchedulerPickResponse {
+		t.Helper()
+		raw, _ := json.Marshal(pluginapi.SchedulerPickRequest{
+			Provider:   "gemini-web2api",
+			Model:      "gemini-3.8-flash",
+			Candidates: candidates,
+		})
+		res, err := p.HandleMethod(pluginabi.MethodSchedulerPick, raw)
+		if err != nil {
+			t.Fatalf("scheduler.pick failed: %v", err)
+		}
+		return res.(pluginapi.SchedulerPickResponse)
+	}
+
+	// Acquire 1 of 2 slots on acc1: fill-first must keep filling acc1 while pending < concurrency.
+	rel1, ok := c1.TryAcquireRequest()
+	if !ok {
+		t.Fatal("failed to acquire first slot on acc1")
+	}
+	if resp := pick(); resp.AuthID != "gemini-web2api-acc1.json" {
+		rel1()
+		t.Fatalf("expected fill-first to keep picking acc1 while slot available (pending=1/2), got %+v", resp)
+	}
+
+	// Acquire 2nd slot on acc1 (now full 2/2): fill-first must spill over to acc2.
+	rel2, ok := c1.TryAcquireRequest()
+	if !ok {
+		rel1()
+		t.Fatal("failed to acquire second slot on acc1")
+	}
+	if resp := pick(); resp.AuthID != "gemini-web2api-acc2.json" {
+		rel2()
+		rel1()
+		t.Fatalf("expected fill-first to spill to acc2 when acc1 is full (pending=2/2), got %+v", resp)
+	}
+	rel2()
+	rel1()
+
+	// Cool down both accounts for 30s (< 1 minute): scheduler must reject immediately instead of delegating.
+	rt.Pool.SetTimings(30*time.Second, 30*time.Minute)
+	rt.Pool.ReportFailure("acc1@example.com", "gemini-3.8-flash", &gemini.ProtocolError{HTTPStatus: 429, Code: 1095, Message: "rate limit"})
+	rt.Pool.ReportFailure("acc2@example.com", "gemini-3.8-flash", &gemini.ProtocolError{HTTPStatus: 429, Code: 1095, Message: "rate limit"})
+	resp := pick()
+	if !resp.Handled || !resp.Reject || resp.RejectCode != "rate_limit_exceeded" {
+		t.Fatalf("expected immediate reject when all accounts are cooling down (<1m), got %+v", resp)
+	}
+}
+
+func TestExecutorStreamPanicAfterHeadersStillClosesHostStream(t *testing.T) {
+	tmpDir := t.TempDir()
+	closedCh := make(chan string, 1)
+	p := cpa.NewPlugin(func(method string, raw []byte) ([]byte, error) {
+		if method == pluginabi.MethodHostStreamClose {
+			closedCh <- string(raw)
+		}
+		return json.Marshal(pluginabi.Envelope{OK: true, Result: json.RawMessage(`{}`)})
+	})
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
+	}()
+
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+
+	rt.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// Mutate header after WriteHeader concurrently while main goroutine reads headers
+		w.Header().Set("X-After-Header", "mutated")
+		panic("boom after headers")
+	})
+
+	streamReq, _ := json.Marshal(map[string]any{
+		"stream_id": "stream-panic-200",
+		"model":     "gemini-4-neon",
+		"format":    "openai-responses",
+		"payload":   []byte(`{"model":"gemini-4-neon","input":"hi","stream":true}`),
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodExecutorExecuteStream, streamReq); err != nil {
+		t.Fatalf("executor.execute_stream failed: %v", err)
+	}
+
+	select {
+	case closePayload := <-closedCh:
+		if !strings.Contains(closePayload, "boom after headers") {
+			t.Fatalf("expected panic error in host.stream.close, got %s", closePayload)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("host.stream.close was never called after post-header panic")
+	}
+}
+
+func TestSecurityAndRoutingBoundaries(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
+	}()
+
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+
+	// 1. Path traversal in ReadAccountStorageState must be rejected.
+	for _, badID := range []string{"../escape", "a/b", `a\b`, "..", "."} {
+		if _, _, err := rt.ReadAccountStorageState(badID); err == nil || !strings.Contains(err.Error(), "invalid account_id") {
+			t.Fatalf("expected invalid account_id error for %q, got %v", badID, err)
+		}
+	}
+
+	// 2. Relative URL without leading slash in executor.http_request must normalize to /v1/models.
+	var gotPath, gotRawPath string
+	rt.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotRawPath = r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	httpReqRaw, _ := json.Marshal(pluginapi.ExecutorHTTPRequest{
+		Method: http.MethodGet,
+		URL:    "v1/models",
+	})
+	httpRes, err := p.HandleMethod(pluginabi.MethodExecutorHTTPRequest, httpReqRaw)
+	if err != nil {
+		t.Fatalf("executor.http_request failed: %v", err)
+	}
+	if httpRes.(pluginapi.ExecutorHTTPResponse).StatusCode != http.StatusOK || gotPath != "/v1/models" {
+		t.Fatalf("expected normalized /v1/models (200), got status=%d path=%q", httpRes.(pluginapi.ExecutorHTTPResponse).StatusCode, gotPath)
+	}
+
+	// 3. Special characters in Gemini model name must be path-escaped and not inject query parameters.
+	execReqRaw, _ := json.Marshal(map[string]any{
+		"model":   "gemini-4?injected=1#frag",
+		"format":  "gemini",
+		"payload": []byte(`{"contents":[{"parts":[{"text":"hi"}]}]}`),
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodExecutorExecute, execReqRaw); err != nil {
+		t.Fatalf("executor.execute escaped model failed: %v", err)
+	}
+	if !strings.Contains(gotRawPath, "%3F") || !strings.Contains(gotRawPath, "%23") {
+		t.Fatalf("expected model path characters to be escaped, got rawPath=%q path=%q", gotRawPath, gotPath)
+	}
+
+	// 4. Concurrent status + reconfigure must stay race-free and rebuild runtime on data_dir change.
+	tmpDir2 := t.TempDir()
+	cfg2YAML := []byte("data_dir: " + filepath.ToSlash(tmpDir2) + "\nauto_start: false\nguest_enabled: false\nlog_file: true\n")
+	reconf2Req, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfg2YAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/management/gemini-web2api/status",
+	})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			_, _ = p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = p.HandleMethod(pluginabi.MethodPluginReconfigure, reconf2Req)
+	}()
+	wg.Wait()
+
+	rt2, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() after data_dir change failed: %v", err)
+	}
+	if rt2 == rt || !strings.HasPrefix(rt2.DataDir, filepath.Clean(tmpDir2)) {
+		t.Fatalf("expected rebuilt runtime for new data_dir %s, got %s (same=%v)", tmpDir2, rt2.DataDir, rt2 == rt)
+	}
+
+	// 5. NonstreamKeepalive must default to false in CPA plugin config to prevent 10s recorder status 200 lock.
+	_, parsedCfg, _, err := cpa.ParsePluginConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig empty failed: %v", err)
+	}
+	if parsedCfg.NonstreamKeepalive {
+		t.Fatalf("expected NonstreamKeepalive=false in CPA plugin config, got true")
+	}
+
+	// 6. Host header, Alt query param, and uppercase HTTPS scheme must propagate cleanly.
+	var gotHost, gotAlt, gotScheme string
+	rt2.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		gotAlt = r.URL.Query().Get("alt")
+		gotScheme = r.URL.Scheme
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	execHostReq, _ := json.Marshal(map[string]any{
+		"model":   "gemini-3.8-flash",
+		"format":  "gemini",
+		"alt":     "sse",
+		"headers": http.Header{"Host": {"proxy.example.org:8317"}},
+		"payload": []byte(`{"contents":[{"parts":[{"text":"hi"}]}]}`),
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodExecutorExecute, execHostReq); err != nil {
+		t.Fatalf("executor.execute host/alt failed: %v", err)
+	}
+	if gotHost != "proxy.example.org:8317" || gotAlt != "sse" {
+		t.Fatalf("expected Host=proxy.example.org:8317 and alt=sse, got host=%q alt=%q", gotHost, gotAlt)
+	}
+
+	httpUpperReq, _ := json.Marshal(pluginapi.ExecutorHTTPRequest{
+		Method:  http.MethodGet,
+		URL:     "HTTPS://api.example.org/v1beta/files",
+		Headers: http.Header{"Host": {"direct.example.org:8317"}},
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodExecutorHTTPRequest, httpUpperReq); err != nil {
+		t.Fatalf("executor.http_request uppercase scheme failed: %v", err)
+	}
+	if gotHost != "direct.example.org:8317" || !strings.EqualFold(gotScheme, "https") {
+		t.Fatalf("expected Host=direct.example.org:8317 and scheme=https, got host=%q scheme=%q", gotHost, gotScheme)
 	}
 }
 

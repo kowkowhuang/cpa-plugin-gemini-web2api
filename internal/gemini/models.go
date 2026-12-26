@@ -14,8 +14,10 @@ import (
 
 // Model 表示账号启动时发现的网页模型
 type Model struct {
-	ID           string
-	DisplayName  string
+	ID          string
+	DisplayName string
+	// ServedNames 为上游回报的型号名（不含档位名）：hl=en 目录与账号界面语言目录中的名字，派生条目沿用所派生模型的值
+	ServedNames  []string
 	Description  string
 	Hash         string
 	Capabilities []string
@@ -25,6 +27,8 @@ type Model struct {
 	ThinkingLevels []ThinkingLevel
 	// Feature 为该 ID 在生成请求中选中的官网工具，普通对话模型为零
 	Feature Feature
+	// FormatOption 为工具菜单中强制选中的选项 ID（如 GIF 格式 64），零表示使用默认选项
+	FormatOption int
 	// Gem 为 Gem 条目的 Gem ID，写入生成请求 19 槽
 	Gem string
 	// PredefinedGem 表示该条目是官网 CNgdBe 类型 3 的 Google 预置 Gem
@@ -33,10 +37,30 @@ type Model struct {
 	Variant string
 	// Position 是条目在官网目录中的位置键（界面与 mode、变体键或工具编号），官网改名时不变
 	Position string
+	// CustomAppID 为该条目挂载的官网自定义 MCP 应用 ID，普通模型为空
+	CustomAppID string
+	// CustomAppName 为该条目挂载的官网自定义 MCP 应用显示名
+	CustomAppName string
+	// TemporaryChat 表示该条目是以官网临时对话路径发送并核对实际回报型号名的派生条目
+	TemporaryChat bool
+	// AliasOf 为派生条目在公开目录中指向的同路径模型 ID
+	AliasOf string
 }
+
+// DefaultTemporaryModelName 是官网临时对话当前实际回答的型号名初始值，见 docs/protocol.md 的“Temporary Chat 与普通会话”
+const DefaultTemporaryModelName = "3.5 Flash-Lite"
+
+// LocalModelSuffix 是挂载官网自定义 MCP 应用的派生模型 ID 后缀
+const LocalModelSuffix = "-local"
 
 // ImageModelID 是官网 Create image 工具的公开模型 ID
 const ImageModelID = "gemini-3.1-flash-image"
+
+// GIFModelID 是官网 Create image 工具的 GIF 公开模型 ID
+const GIFModelID = "gemini-gif"
+
+// VideoGIFModelID 是官网 Create video 工具的 GIF 公开模型 ID
+const VideoGIFModelID = "gemini-video-gif"
 
 // featureTool 是以独立公开 ID 提供、由账户默认模型协调的官网输入框工具
 type featureTool struct {
@@ -46,16 +70,20 @@ type featureTool struct {
 	feature     Feature
 	// capabilities 为账户能力表 payload[17] 中启用该工具需要的全部能力号
 	capabilities []int
+	// formatOption 为工具子菜单中需强制选中的格式选项 ID（0 表示使用官网默认）
+	formatOption int
 }
 
 // featureTools 是公开为独立模型 ID 的官网工具
 var featureTools = []featureTool{
-	{ImageModelID, "Nano Banana 2", "Gemini Web image generation and editing", FeatureImage, []int{82}},
-	{"gemini-video", "Video", "Gemini Web video generation", FeatureVideo, []int{71, 140}},
-	{"gemini-music", "Music", "Gemini Web music generation", FeatureMusic, []int{139}},
-	{"gemini-canvas", "Canvas", "Gemini Web Canvas documents and code", FeatureCanvas, []int{51}},
-	{"gemini-deep-research", "Deep Research", "Gemini Web Deep Research reports", FeatureDeepResearch, []int{50}},
-	{"gemini-guided-learning", "Guided Learning", "Gemini Web Guided Learning", FeatureLearning, []int{117}},
+	{ImageModelID, "Nano Banana 2", "Gemini Web image generation and editing", FeatureImage, []int{82}, 0},
+	{"gemini-video", "Video", "Gemini Web video generation", FeatureVideo, []int{71, 140}, 0},
+	{GIFModelID, "GIF", "Gemini Web animated GIF generation", FeatureImage, []int{82}, 64},
+	{VideoGIFModelID, "Video GIF", "Gemini Web video-to-GIF generation", FeatureVideo, []int{71, 140}, 66},
+	{"gemini-music", "Music", "Gemini Web music generation", FeatureMusic, []int{139}, 0},
+	{"gemini-canvas", "Canvas", "Gemini Web Canvas documents and code", FeatureCanvas, []int{51}, 0},
+	{"gemini-deep-research", "Deep Research", "Gemini Web Deep Research reports", FeatureDeepResearch, []int{50}, 0},
+	{"gemini-guided-learning", "Guided Learning", "Gemini Web Guided Learning", FeatureLearning, []int{117}, 0},
 }
 
 // ModelCatalog 表示单个账号当前可用的模型目录
@@ -122,20 +150,42 @@ var nativeImageRatios = []string{"2:3", "21:9", "1:8", "8:1"}
 // imageAspectRatios 是生图支持的全部宽高比（官网菜单与原生比例），用于比对 size 与 aspect_ratio 的目标比例
 var imageAspectRatios = []string{"1:1", "9:16", "3:4", "4:3", "16:9", "2:3", "21:9", "1:8", "8:1"}
 
-// toolChoice 是生成请求选中的工具选项：options 写入 55 槽，sources 为其中 Sources 组的选项，aspectRatio 为请求宽高比时选中的标签，aspectOrder 与 durationOrder 为选中的宽高比与视频时长在官网菜单中的序号（从 1 起）
+// toolChoice 是生成请求选中的工具选项：options 写入 55 槽，sources 为其中 Sources 组的选项，aspectRatio 为请求宽高比时选中的标签，aspectOrder 与 durationOrder 为选中的宽高比与视频时长在官网菜单中的序号（从 1 起），count 为选中的生图张数
 type toolChoice struct {
 	options       []int
 	sources       []int
 	aspectRatio   string
 	aspectOrder   int
 	durationOrder int
+	count         int
 }
 
-// toolSelection 返回工具选中的选项：各组默认项，请求宽高比时 Aspect ratio 组换成比例最接近的一项；工具没有选项组时为 nil
-func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolChoice {
+// toolSelectionWith 返回工具选中的选项：各组默认项，请求宽高比时 Aspect ratio 组换成比例最接近的一项，指定 formatOption 时强制选中对应格式选项，指定 imageCount 且目录含 Count 组时选中对应张数选项；工具没有选项组时为 nil
+func (c ModelCatalog) toolSelectionWith(feature Feature, aspectRatio string, formatOption int, imageCount int) *toolChoice {
 	options, ok := c.options[feature]
 	if !ok {
 		return nil
+	}
+	overrideGroup := ""
+	if formatOption > 0 {
+		for _, option := range options {
+			if option.id == formatOption {
+				overrideGroup = option.group
+				break
+			}
+		}
+	}
+	countOptionID := 0
+	countGroup := ""
+	if feature == FeatureImage && formatOption == 0 && imageCount >= 1 && imageCount <= 10 {
+		targetID := 69 + imageCount
+		for _, option := range options {
+			if option.id == targetID {
+				countOptionID = option.id
+				countGroup = option.group
+				break
+			}
+		}
 	}
 	requested, hasRatio := parseAspectRatio(aspectRatio)
 	choice := &toolChoice{options: make([]int, 0)}
@@ -143,11 +193,38 @@ func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolCh
 	order := make(map[string]int)
 	for _, option := range options {
 		order[option.group]++
+		if formatOption > 0 && option.id == formatOption {
+			choice.options = append(choice.options, option.id)
+			continue
+		}
+		if overrideGroup != "" && option.group == overrideGroup {
+			continue
+		}
+		if formatOption == 66 && option.group == "Duration" {
+			continue
+		}
+		if formatOption == 64 && option.group == "Count" {
+			continue
+		}
+		if countOptionID > 0 && option.id == countOptionID {
+			choice.options = append(choice.options, option.id)
+			choice.count = imageCount
+			continue
+		}
+		if countGroup != "" && option.group == countGroup {
+			continue
+		}
 		ratio, isRatio := parseAspectRatio(option.label)
 		if hasRatio && option.group == "Aspect ratio" && isRatio {
+			if formatOption == 64 && option.id != 59 && option.id != 63 {
+				continue
+			}
 			if distance := math.Abs(math.Log(ratio / requested)); distance < closestDistance {
 				closest, closestDistance, closestOrder = option, distance, order[option.group]
 			}
+			continue
+		}
+		if formatOption == 64 && option.group == "Aspect ratio" && option.id != 59 && option.id != 63 {
 			continue
 		}
 		if option.selected {
@@ -166,7 +243,7 @@ func (c ModelCatalog) toolSelection(feature Feature, aspectRatio string) *toolCh
 	if closest.id >= 0 {
 		choice.options = append(choice.options, closest.id)
 		choice.aspectRatio, choice.aspectOrder = closest.label, closestOrder
-		if slices.Contains(nativeImageRatios, aspectRatio) {
+		if formatOption == 0 && slices.Contains(nativeImageRatios, aspectRatio) {
 			choice.aspectRatio = aspectRatio
 		}
 	}
@@ -231,14 +308,14 @@ func (c ModelCatalog) List() []Model {
 	return models
 }
 
-// Resolve 依次按当前目录（公开 ID、官方名称或 hash）、改名记录与 gemini-default 查找模型，ID 可带 models/ 或 google/ 前缀
+// Resolve 依次按当前目录（公开 ID、官方名称或 hash）、与它指同一模型的其他公开 ID（SameModelIDs）与 gemini-default 查找模型，ID 可带 models/ 或 google/ 前缀
 func (c ModelCatalog) Resolve(value string) (Model, error) {
 	id := NormalizeModelID(value)
 	if index, ok := c.lookup[id]; ok {
 		return c.models[index], nil
 	}
-	if rename, ok := renamedModel(id); ok {
-		if index, ok := c.lookup[rename.Current]; ok && c.models[index].Hash == rename.Hash {
+	for _, same := range SameModelIDs(id) {
+		if index, ok := c.lookup[same]; ok {
 			return c.models[index], nil
 		}
 	}
@@ -333,6 +410,7 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		models = append(models, Model{
 			ID:             modelID(displayName),
 			DisplayName:    displayName,
+			ServedNames:    []string{displayName},
 			Description:    description,
 			Hash:           hash,
 			Capabilities:   []string{"generateContent", "streamGenerateContent"},
@@ -361,6 +439,7 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		models = append(models, Model{
 			ID:             modelID(displayName),
 			DisplayName:    displayName,
+			ServedNames:    []string{displayName},
 			Description:    description,
 			Hash:           entry.variant,
 			Capabilities:   []string{"generateContent", "streamGenerateContent"},
@@ -396,12 +475,33 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 		if slices.ContainsFunc(tool.capabilities, func(capability int) bool { return !slices.Contains(accountCapabilities, any(float64(capability))) }) {
 			continue
 		}
+		if tool.formatOption > 0 && !slices.ContainsFunc(catalog.options[tool.feature], func(option toolOption) bool { return option.id == tool.formatOption }) {
+			continue
+		}
 		entry := defaultModel
-		entry.ID, entry.DisplayName, entry.Description, entry.Default, entry.Feature, entry.Position = tool.id, tool.displayName, tool.description, false, tool.feature, fmt.Sprintf("tool/%d", tool.feature)
-		if tool.feature == FeatureVideo {
+		pos := fmt.Sprintf("tool/%d", tool.feature)
+		if tool.formatOption > 0 {
+			pos = fmt.Sprintf("tool/%d/%d", tool.feature, tool.formatOption)
+		}
+		entry.ID, entry.DisplayName, entry.Description, entry.Default, entry.Feature, entry.FormatOption, entry.Position = tool.id, tool.displayName, tool.description, false, tool.feature, tool.formatOption, pos
+		if tool.feature == FeatureImage || tool.feature == FeatureVideo || tool.feature == FeatureMusic {
+			entry.ThinkingLevels = nil
+		}
+		if tool.feature == FeatureVideo && tool.formatOption == 0 {
 			entry.Capabilities = append(slices.Clone(entry.Capabilities), "predictLongRunning")
 		}
 		catalog.add(entry)
+	}
+	if slices.Contains(accountCapabilities, any(float64(50))) {
+		for _, entry := range models {
+			entry.ID = entry.ID + "-deep-research"
+			entry.DisplayName = entry.DisplayName + " Deep Research"
+			entry.Description = "Gemini Web Deep Research reports"
+			entry.Default = false
+			entry.Feature = FeatureDeepResearch
+			entry.Position = "research/" + strings.TrimPrefix(entry.Position, "chat/")
+			catalog.add(entry)
+		}
 	}
 	taskPolicy := parsePolicy(payload, 2)
 	for _, entry := range models {
@@ -415,12 +515,161 @@ func parseModelCatalog(payload []any) (ModelCatalog, error) {
 	return catalog, nil
 }
 
+// localize 把账号界面语言下的目录 local 中各对话模型的名字加入同一 mode 与变体键条目的 ServedNames
+func (c *ModelCatalog) localize(local ModelCatalog) {
+	names := make(map[string]string)
+	for _, model := range local.models {
+		if model.Feature == 0 && model.Gem == "" {
+			names[fmt.Sprintf("%d/%s", model.Mode, model.Variant)] = model.DisplayName
+		}
+	}
+	for index, model := range c.models {
+		if name, ok := names[fmt.Sprintf("%d/%s", model.Mode, model.Variant)]; ok && !slices.Contains(model.ServedNames, name) {
+			c.models[index].ServedNames = append(slices.Clone(model.ServedNames), name)
+		}
+	}
+}
+
+// ChatThinkingLevels 返回与 model 同一 mode 与变体的普通对话模型可选思考强度
+func (c ModelCatalog) ChatThinkingLevels(model Model) []ThinkingLevel {
+	for _, entry := range c.models {
+		if entry.Feature == 0 && entry.Gem == "" && entry.CustomAppID == "" && entry.Mode == model.Mode && entry.Variant == model.Variant {
+			return entry.ThinkingLevels
+		}
+	}
+	return nil
+}
+
 // removeTools 去掉目录末尾的官网工具与 Task 条目，用于官网工具菜单全部禁用的访客会话
 func (c *ModelCatalog) removeTools() {
 	for index := len(c.models) - 1; index >= 0 && c.models[index].Feature != 0; index-- {
 		delete(c.lookup, strings.ToLower(c.models[index].ID))
 		c.models = c.models[:index]
 	}
+}
+
+// withTemporaryModel 返回更新临时对话派生模型后的目录副本：name 为空时使用 DefaultTemporaryModelName；name 与账号菜单中任一对话模型同名时移除该条目，否则派生同请求形状的条目（优先取 gemini-auto）
+func (c ModelCatalog) withTemporaryModel(name string) ModelCatalog {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = DefaultTemporaryModelName
+	}
+	base := make([]Model, 0, len(c.models)+1)
+	lookup := make(map[string]int, len(c.lookup)+2)
+	defaultIndex := -1
+	baseIndex := -1
+	id := modelID(name)
+	sameAsMenu := false
+	for _, model := range c.models {
+		if model.TemporaryChat {
+			continue
+		}
+		index := len(base)
+		model.Capabilities = append([]string(nil), model.Capabilities...)
+		base = append(base, model)
+		lookup[strings.ToLower(model.ID)] = index
+		if model.Default {
+			defaultIndex = index
+		}
+		if model.Feature == 0 && model.Gem == "" && model.CustomAppID == "" {
+			lookup[strings.ToLower(model.DisplayName)] = index
+			lookup[strings.ToLower(model.Hash)] = index
+			if model.Mode == autoMode {
+				baseIndex = index
+			}
+			if strings.EqualFold(model.ID, id) || slices.ContainsFunc(model.ServedNames, func(s string) bool { return strings.EqualFold(s, name) }) {
+				sameAsMenu = true
+			}
+		}
+	}
+	next := ModelCatalog{
+		models:               base,
+		lookup:               lookup,
+		defaultIndex:         defaultIndex,
+		options:              c.options,
+		personalIntelligence: c.personalIntelligence,
+		locked:               slices.Clone(c.locked),
+	}
+	if sameAsMenu || len(base) == 0 {
+		return next
+	}
+	if baseIndex < 0 {
+		if defaultIndex >= 0 {
+			baseIndex = defaultIndex
+		} else {
+			baseIndex = 0
+		}
+	}
+	source := base[baseIndex]
+	entry := Model{
+		ID:            id,
+		DisplayName:   name,
+		ServedNames:   []string{name},
+		Description:   "Gemini Web Temporary Chat model (not saved to website history)",
+		Hash:          source.Hash,
+		Capabilities:  []string{"generateContent", "streamGenerateContent"},
+		Mode:          source.Mode,
+		Variant:       source.Variant,
+		Position:      "temporary",
+		TemporaryChat: true,
+		AliasOf:       source.ID,
+	}
+	next.add(entry)
+	if _, exists := next.lookup[strings.ToLower(entry.DisplayName)]; !exists {
+		next.lookup[strings.ToLower(entry.DisplayName)] = len(next.models) - 1
+	}
+	return next
+}
+
+// withCustomApp 返回基于当前目录副本派生自定义 MCP 模型后的新目录：app.ID 为空时移除全部自定义应用派生条目，非空时仅为 Task 模型派生 <模型>-local（即 <模型>-task-local）
+func (c ModelCatalog) withCustomApp(app CustomApp) ModelCatalog {
+	base := make([]Model, 0, len(c.models))
+	lookup := make(map[string]int, len(c.lookup))
+	for _, model := range c.models {
+		if model.CustomAppID != "" {
+			continue
+		}
+		index := len(base)
+		model.Capabilities = append([]string(nil), model.Capabilities...)
+		base = append(base, model)
+		lookup[strings.ToLower(model.ID)] = index
+		if model.Feature == 0 && model.Gem == "" && !model.TemporaryChat {
+			lookup[strings.ToLower(model.DisplayName)] = index
+			lookup[strings.ToLower(model.Hash)] = index
+		} else if model.TemporaryChat {
+			if _, exists := lookup[strings.ToLower(model.DisplayName)]; !exists {
+				lookup[strings.ToLower(model.DisplayName)] = index
+			}
+		}
+	}
+	next := ModelCatalog{
+		models:               base,
+		lookup:               lookup,
+		defaultIndex:         c.defaultIndex,
+		options:              c.options,
+		personalIntelligence: c.personalIntelligence,
+		locked:               slices.Clone(c.locked),
+	}
+	if app.ID == "" {
+		return next
+	}
+	for _, model := range base {
+		if model.Gem != "" || model.TemporaryChat || model.Feature != FeatureTask {
+			continue
+		}
+		derived := model
+		derived.ID = model.ID + LocalModelSuffix
+		derived.DisplayName = model.DisplayName + " Local"
+		derived.Default = false
+		derived.CustomAppID = app.ID
+		derived.CustomAppName = app.Name
+		derived.Position = "local/" + model.Position
+		if derived.Description == "" {
+			derived.Description = "Local workspace tools via Gemini Custom MCP"
+		}
+		next.add(derived)
+	}
+	return next
 }
 
 // add 追加只按公开 ID 查找的官网工具条目
@@ -511,7 +760,7 @@ func (m Model) thinkingLevel(requested ThinkingLevel) ThinkingLevel {
 }
 
 // clientFeatures 是登录页面在客户端扩展头第 8 槽声明的功能编号
-var clientFeatures = []int{4, 33, 22, 5, 6, 8, 16, 19, 20, 38}
+var clientFeatures = []int{4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 43, 52}
 
 // guestClientFeatures 是访客页面在客户端扩展头第 8 槽声明的功能编号
 var guestClientFeatures = []int{4, 33, 22, 6, 16, 19, 20, 38}

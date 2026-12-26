@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,17 +67,29 @@ type Client struct {
 	authUser   int
 	pathPrefix string
 
-	bootstrapMu sync.RWMutex
-	bootstrap   *Bootstrap
+	bootstrapMu    sync.RWMutex
+	bootstrap      *Bootstrap
+	localMCP       CustomApp
+	temporaryModel string
+	uploadCache    uploadCache
 
-	cookieMu    sync.Mutex
-	cookies     map[string]Cookie
+	cookieMu sync.Mutex
+	cookies  map[string]Cookie
+	// saveMu 串行化 Cookie 落盘，取锁后再读最新快照，避免并行响应的旧快照覆盖新 Cookie
+	saveMu      sync.Mutex
 	save        func([]Cookie) error
 	refresh     func(context.Context) ([]Cookie, error)
 	rotateBound func(context.Context, func() []Cookie, func(*http.Request) (int, http.Header, error)) (time.Duration, error)
 	refreshSlot *semaphore.Weighted
 	// cookieVersion 是续签成功的次数，请求发出前读取，续签时与之比较以复用其他请求刚完成的续签
 	cookieVersion atomic.Uint64
+	// telemetry 管理页面统计上报与界面事件会话状态
+	telemetry *telemetryState
+}
+
+// ChromeVersion 返回客户端生命周期内绑定的 Chrome 主版本
+func (c *Client) ChromeVersion() int {
+	return c.chrome.major
 }
 
 // ContextWindow 返回账号套餐对应的网页输入窗口
@@ -132,6 +145,21 @@ func (c *Client) TryAcquireRequest() (func(), bool) {
 	return c.releaseRequest, true
 }
 
+// HasCustomAppModel 报告 modelID 在当前账号目录中是否解析为挂载官网自定义应用的 -local 模型
+func (c *Client) HasCustomAppModel(modelID string) bool {
+	if c.guest || modelID == "" {
+		return false
+	}
+	c.bootstrapMu.RLock()
+	bootstrap := c.bootstrap
+	c.bootstrapMu.RUnlock()
+	if bootstrap == nil {
+		return false
+	}
+	model, err := c.resolveRequestModel(bootstrap.Catalog, modelID)
+	return err == nil && model.CustomAppID != ""
+}
+
 // YieldRequest 取得一个让出请求槽的名额，同一账号同时只有一个请求能让出，成功时返回归还名额的函数
 func (c *Client) YieldRequest() (func(), bool) {
 	if !c.yieldSlot.TryAcquire(1) {
@@ -170,7 +198,7 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 	if err != nil {
 		return nil, err
 	}
-	httpClient, err := chrome.httpClient(upstreamIdleTimeout, tls_client.WithProxyUrl(proxyURL))
+	httpClient, err := chrome.httpClient(upstreamIdleTimeout, proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -199,6 +227,9 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 		refresh:     source.Refresh,
 		rotateBound: source.RotateBound,
 		timer:       pageTimer{origin: time.Now()},
+	}
+	if !source.DisableTelemetry {
+		client.telemetry = newTelemetryState(time.Now())
 	}
 	if source.AuthUser > 0 {
 		client.authUser = source.AuthUser
@@ -312,6 +343,7 @@ func (c *Client) Init(ctx context.Context) error {
 }
 
 func (c *Client) init(ctx context.Context, allowRefresh bool) error {
+	navStarted := time.Now()
 	version := c.cookieVersion.Load()
 	resp, err := c.navigate(ctx, c.pageURL(pathInit))
 	if err != nil {
@@ -354,10 +386,39 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	if err := c.absorbResponseCookies(req.URL, resp); err != nil {
 		return err
 	}
-	catalog, accountTier, err := c.fetchModelCatalog(ctx, bootstrap)
-	var preferences Preferences
-	if err == nil && !c.guest {
-		preferences, err = c.fetchPreferences(ctx, bootstrap)
+	var (
+		catalog     ModelCatalog
+		accountTier AccountTier
+		preferences Preferences
+		abuseStatus AbuseStatus
+		abuseErr    error
+	)
+	if c.guest {
+		catalog, accountTier, err = c.fetchModelCatalog(ctx, bootstrap, 0)
+	} else {
+		// 按官网首页载入顺序分配首波 _reqid（ESY5D、otAQ7b、GPRiHf），并行发出请求
+		prefReqID := c.nextReqID()
+		catalogReqID := c.nextReqID()
+		abuseReqID := c.nextReqID()
+		var catalogErr, prefErr error
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			preferences, prefErr = c.fetchPreferencesWithID(ctx, bootstrap, prefReqID)
+		}()
+		go func() {
+			defer wg.Done()
+			catalog, accountTier, catalogErr = c.fetchModelCatalog(ctx, bootstrap, catalogReqID)
+		}()
+		go func() {
+			defer wg.Done()
+			abuseStatus, abuseErr = c.fetchAbuseStatus(ctx, bootstrap, abuseReqID)
+		}()
+		wg.Wait()
+		if err = catalogErr; err == nil {
+			err = prefErr
+		}
 	}
 	if err != nil {
 		if allowRefresh && renewable(err) && c.refresh != nil {
@@ -369,12 +430,12 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 		return retryableProtocolError(err.Error(), err)
 	}
 	if !c.guest {
-		if status, err := c.fetchAbuseStatus(ctx, bootstrap); err != nil {
-			logging.Warn(c.accountID, "读取账号异常状态失败", "原因", err)
+		if abuseErr != nil {
+			logging.Warn(c.accountID, "读取账号异常状态失败", "原因", abuseErr)
 		} else {
-			c.abuse.Store(&status)
-			if status.Restricted {
-				logging.Warn(c.accountID, "Google 对该账号给出异常标记，账号可能受限，可在浏览器打开 Gemini 查看提示", "状态码", status.Code, "信号", status.Signal)
+			previous := c.abuse.Swap(&abuseStatus)
+			if abuseStatus.Restricted && (previous == nil || *previous != abuseStatus) {
+				logging.Warn(c.accountID, "Google 对该账号给出异常标记，账号可能受限，可在浏览器打开 Gemini 查看提示", "状态码", abuseStatus.Code, "信号", abuseStatus.Signal)
 			}
 		}
 	}
@@ -392,8 +453,23 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	bootstrap.AccountTier = accountTier
 	bootstrap.Preferences = preferences
 	c.bootstrapMu.Lock()
+	if !c.guest {
+		tempName := c.temporaryModel
+		if tempName == "" {
+			tempName = RememberedTemporaryModel(c.accountID)
+		}
+		bootstrap.Catalog = bootstrap.Catalog.withTemporaryModel(tempName)
+		if c.localMCP.ID != "" {
+			bootstrap.Catalog = bootstrap.Catalog.withCustomApp(c.localMCP)
+		}
+	}
 	c.bootstrap = &bootstrap
 	c.bootstrapMu.Unlock()
+	c.timer.mu.Lock()
+	c.timer.origin = time.Now()
+	c.timer.last = 0
+	c.timer.mu.Unlock()
+	c.emitPageLoadTelemetry(bootstrap, navStarted, time.Since(navStarted))
 	return nil
 }
 
@@ -418,15 +494,22 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		return err
 	}
 	request.ModelMode = model.Mode
-	request.ThinkingLevel = model.thinkingLevel(request.ThinkingLevel)
+	if !(model.Feature == FeatureTask && request.ThinkingExplicit && slices.Contains(bootstrap.Catalog.ChatThinkingLevels(model), request.ThinkingLevel)) {
+		request.ThinkingLevel = model.thinkingLevel(request.ThinkingLevel)
+	}
 	if model.Feature != 0 {
 		request.Feature = model.Feature
 	}
+	if model.FormatOption != 0 {
+		request.FormatOption = model.FormatOption
+	}
 	request.Gem = model.Gem
-	request.tools = bootstrap.Catalog.toolSelection(request.Feature, request.AspectRatio)
+	request.CustomAppID = model.CustomAppID
+	request.CustomAppName = model.CustomAppName
+	request.tools = bootstrap.Catalog.toolSelectionWith(request.Feature, request.AspectRatio, request.FormatOption, request.ImageCount)
 	request.personalIntelligence = bootstrap.Catalog.personalIntelligence
-	temporaryChat := c.TemporaryChats() && !request.Feature.savedChatOnly() && !request.ClientTools
-	if request.Conversation.Snapshot().Saved {
+	temporaryChat := model.TemporaryChat || c.TemporaryChats() && request.allowsTemporaryChat(model)
+	if !model.TemporaryChat && request.Conversation.Snapshot().Saved {
 		temporaryChat = false
 	}
 	if allowRefresh && c.freeTier() {
@@ -450,13 +533,6 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	trace := logging.FromContext(ctx)
 	trace.SetThinking(request.ThinkingLevel.String())
-	uploads, uploadBytes := 0, 0
-	for _, file := range request.Files {
-		if file.URL == "" {
-			uploads++
-			uploadBytes += len(file.Data)
-		}
-	}
 	uploadStarted := time.Now()
 	uploadFailed := func(err error) error {
 		if allowRefresh && renewable(err) && c.refresh != nil {
@@ -464,6 +540,45 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		}
 		return err
 	}
+	type uploadGroup struct {
+		hash    [32]byte
+		indices []int
+	}
+	var cachedKeys [][32]byte
+	var pendingGroups []uploadGroup
+	var preUploaded []int
+	groupIndexByHash := make(map[[32]byte]int)
+	uploadBytes := 0
+	cacheHits := 0
+	dedupSaved := 0
+	now := time.Now()
+	for index := range request.Files {
+		file := &request.Files[index]
+		if file.URL != "" {
+			if file.FileID == "" {
+				preUploaded = append(preUploaded, index)
+			}
+			continue
+		}
+		hash := uploadCacheKey(*file)
+		if cached, ok := c.uploadCache.get(hash, now); ok {
+			file.URL = cached.URL
+			file.MimeType = cached.MimeType
+			file.FileID = cached.FileID
+			cachedKeys = append(cachedKeys, hash)
+			cacheHits++
+			continue
+		}
+		if pos, exists := groupIndexByHash[hash]; exists {
+			pendingGroups[pos].indices = append(pendingGroups[pos].indices, index)
+			dedupSaved++
+			continue
+		}
+		groupIndexByHash[hash] = len(pendingGroups)
+		pendingGroups = append(pendingGroups, uploadGroup{hash: hash, indices: []int{index}})
+		uploadBytes += len(file.Data)
+	}
+	uploads := len(pendingGroups)
 	if uploads > 0 {
 		trace.SetStage("同意上传条款")
 		if err := c.acceptUploadTerms(ctx, &bootstrap, model, request.ThinkingLevel); err != nil {
@@ -473,22 +588,39 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(uploadLimit)
-	for index := range request.Files {
+	for _, item := range pendingGroups {
+		first := item.indices[0]
+		group.Go(func() error {
+			uploaded, err := c.uploadFile(groupCtx, bootstrap, request.Files[first])
+			if err != nil {
+				return err
+			}
+			for _, idx := range item.indices {
+				request.Files[idx].URL = uploaded.URL
+				request.Files[idx].MimeType = uploaded.MimeType
+			}
+			fileID, err := c.processFile(groupCtx, bootstrap, model, request.ThinkingLevel, uploaded)
+			if err != nil {
+				return err
+			}
+			uploaded.FileID = fileID
+			c.uploadCache.put(item.hash, uploaded, time.Now())
+			for _, idx := range item.indices {
+				request.Files[idx].FileID = fileID
+			}
+			return nil
+		})
+	}
+	for _, index := range preUploaded {
 		file := &request.Files[index]
 		group.Go(func() error {
-			if file.URL == "" {
-				uploaded, err := c.uploadFile(groupCtx, bootstrap, *file)
-				if err != nil {
-					return err
-				}
-				*file = uploaded
+			fileID, err := c.processFile(groupCtx, bootstrap, model, request.ThinkingLevel, *file)
+			if err != nil {
+				return err
 			}
-			if file.FileID == "" {
-				fileID, err := c.processFile(groupCtx, bootstrap, model, request.ThinkingLevel, *file)
-				if err != nil {
-					return err
-				}
-				file.FileID = fileID
+			file.FileID = fileID
+			if len(file.Data) > 0 {
+				c.uploadCache.put(uploadCacheKey(*file), *file, time.Now())
 			}
 			return nil
 		})
@@ -496,7 +628,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if err := group.Wait(); err != nil {
 		return uploadFailed(err)
 	}
-	if uploads > 0 {
+	if uploads > 0 || cacheHits > 0 || dedupSaved > 0 {
 		trace.Stage("附件上传完成", "数量", uploads, "大小", formatBytes(uploadBytes), "耗时", time.Since(uploadStarted))
 	}
 	streamRequestID, err := newProtocolID()
@@ -511,7 +643,15 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if previousMode == 0 {
 		previousMode = selectedModelMode(bootstrap.Catalog, bootstrap.Preferences)
 	}
-	inner := buildGeneratePayload(request, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
+	inputPrompt := request.Prompt
+	if request.CustomAppID != "" && request.CustomAppName != "" {
+		inputPrompt = formatCustomAppPrompt(request.CustomAppName, inputPrompt)
+	}
+	payloadReq := request
+	if request.CustomAppID != "" {
+		payloadReq.Prompt = inputPrompt
+	}
+	inner := buildGeneratePayload(payloadReq, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
 	streamCtx, stopWatch := watchStreamIdle(ctx)
 	defer stopWatch()
 	chatMode := any(0)
@@ -524,11 +664,36 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	tier, enterprise := c.headerTier(bootstrap)
 	modelHeader := buildAccountModelHeader(c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
 
+	emittedTool := false
+	toolCalled := func() bool {
+		return emittedTool || request.LocalToolCalled != nil && request.LocalToolCalled()
+	}
+	retryUploadCache := func(err error) (bool, error) {
+		var cacheErr *ProtocolError
+		if len(cachedKeys) == 0 || toolCalled() || !errors.As(err, &cacheErr) || cacheErr.Code != 1100 {
+			return false, nil
+		}
+		c.uploadCache.delete(cachedKeys)
+		retryReq := request
+		retryReq.Files = make([]FileData, len(request.Files))
+		copy(retryReq.Files, request.Files)
+		for i := range retryReq.Files {
+			if len(retryReq.Files[i].Data) > 0 {
+				retryReq.Files[i].URL = ""
+				retryReq.Files[i].FileID = ""
+			}
+		}
+		return true, c.stream(ctx, retryReq, emit, allowRefresh)
+	}
+
 	failed := func(err error) error {
 		if idle := streamIdleError(streamCtx); idle != nil {
 			return idle
 		}
-		if allowRefresh && renewable(err) && c.refresh != nil {
+		if retried, retryErr := retryUploadCache(err); retried {
+			return retryErr
+		}
+		if allowRefresh && !toolCalled() && renewable(err) && c.refresh != nil {
 			return c.restream(ctx, version, request, emit)
 		}
 		var protocolErr *ProtocolError
@@ -540,17 +705,28 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		return err
 	}
 	trace.SetStage("等待官网响应")
+	sendAt := time.Now()
 	session, err := c.openChannel(streamCtx, c.channelHeaders(bootstrap, modelHeader, streamRequestID))
 	if err != nil {
 		return failed(err)
 	}
 	pollCtx, stopPoll := context.WithCancelCause(streamCtx)
 	defer stopPoll(nil)
+	var taskTermsDone chan struct{}
+	if taskTerms {
+		taskTermsDone = make(chan struct{})
+	}
 	go func() {
+		if taskTermsDone != nil {
+			defer close(taskTermsDone)
+		}
 		err := session.send(streamCtx,
 			[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
-			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{request.Prompt}}},
+			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{inputPrompt}}},
 		)
+		if err == nil {
+			c.emitTurnSendTelemetry(bootstrap, model, sendAt)
+		}
 		if err == nil && taskTerms {
 			err = c.acceptTaskTerms(ctx, bootstrap, model, request.ThinkingLevel)
 		}
@@ -562,28 +738,83 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	next.Turns++
 	next.Saved = !temporaryChat
 	decodeState := NewConversationStateFrom(next)
+	decoder := NewFrameDecoder()
 	if request.OnSession != nil {
 		defer func() {
-			if snapshot := decodeState.Snapshot(); snapshot.CID != "" {
+			snapshot := decodeState.Snapshot()
+			if decoder.lost.CID != "" {
+				snapshot = decoder.lost
+			}
+			if snapshot.CID != "" {
 				snapshot.ModelMode = model.Mode
+				snapshot.ThinkingLevel = request.ThinkingLevel
 				request.OnSession(snapshot)
 			}
 		}()
 	}
+	emittedContent := false
 	withDownload := func(event Event) error {
+		if event.Kind == EventError && len(cachedKeys) > 0 && !emittedContent && !toolCalled() {
+			var cacheErr *ProtocolError
+			if errors.As(event.Err, &cacheErr) && cacheErr.Code == 1100 {
+				return cacheErr
+			}
+		}
+		switch event.Kind {
+		case EventText, EventThought, EventCode, EventMedia, EventImageProgress:
+			emittedContent = true
+		case EventMCPTool:
+			if request.CustomAppID != "" {
+				emittedContent = true
+			}
+		}
 		if event.Media != nil && event.Media.download != nil {
 			event.Media.download.mode, event.Media.download.variant, event.Media.download.level, event.Media.download.temporaryChat = model.Mode, model.Variant, request.ThinkingLevel, temporaryChat
 		}
 		return emit(event)
 	}
-	guard := newModelGuard(model, newFailureTextGuard(withDownload).Emit)
-	decoder := NewFrameDecoder()
+	expectedModel := model
+	expectedModel.Feature = request.Feature
+	expectedModel.FormatOption = request.FormatOption
+	textGuard := newFailureTextGuard(withDownload)
+	textGuard.prompt = request.Prompt
+	guard := newModelGuard(expectedModel, textGuard.Emit)
+	guard.renamed = func(name string) bool {
+		if model.TemporaryChat {
+			c.recordTemporaryModel(name)
+			return false
+		}
+		return c.renamedTo(ctx, bootstrap, model, name)
+	}
+	var pollProgress func([]any) error
+	if request.Feature == FeatureVideo && request.FormatOption == 0 {
+		pollProgress = videoPollRefusal
+	}
 	decoder.heartbeat = trace.UpstreamHeartbeat
 	decoder.awaitIncomplete = request.researchPlan != nil
+	prevRID := next.RID
+	receiptSent := false
 	err = decoder.Decode(func(yield func(streamRecord) error) error {
 		return session.records(pollCtx, trace, yield)
 	}, decodeState, func(event Event) error {
-		progress(streamCtx)
+		switch event.Kind {
+		case EventText, EventThought, EventCode, EventMedia, EventImageProgress, EventMCPTool:
+			progress(streamCtx)
+		}
+		if event.Kind == EventMCPTool && request.CustomAppID != "" {
+			emittedTool = true
+		}
+		if temporaryChat && !model.TemporaryChat && model.Mode == autoMode && event.Kind == EventMetadata && event.Metadata != nil && event.Metadata.ModelName != "" {
+			if event.Metadata.ModelName != c.temporaryModelName() {
+				c.recordTemporaryModel(event.Metadata.ModelName)
+			}
+		}
+		if !receiptSent {
+			if rid := decodeState.Snapshot().RID; rid != "" && rid != prevRID {
+				receiptSent = true
+				c.emitResponseReceipt(bootstrap, rid, model, request.ThinkingLevel)
+			}
+		}
 		return guard.Emit(event)
 	})
 	if cause := context.Cause(pollCtx); cause != nil && streamCtx.Err() == nil {
@@ -605,11 +836,22 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		*request.researchPlan = decoder.researchConfirm
 	}
 	if err == nil && decoder.background && !request.researchConfirm {
-		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, nil, request.researchPlan, guard.Emit)
+	if err == nil && decoder.background && !request.researchConfirm {
+		err = c.awaitTurn(ctx, decodeState, nil, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
+	}
 	}
 	if snapshot := decodeState.Snapshot(); streamInterrupted(err) && !temporaryChat && !c.guest && !request.researchConfirm && snapshot.CID != "" && snapshot.RID != next.RID {
 		trace.Stage("生成流中断，读取会话取回回答", "原因", err)
-		err = c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, nil, request.researchPlan, guard.Emit)
+		recovered := c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
+		var decodedErr *turnDecodedError
+		switch {
+		case recovered == nil || ctx.Err() != nil:
+			err = recovered
+		case errors.As(recovered, &decodedErr):
+			err = decodedErr.err
+		default:
+			trace.Stage("读取会话没有取回回答，按断流原因结束", "原因", recovered)
+		}
 	}
 	if errors.Is(err, ErrModelMismatch) && !guard.Emitted() {
 		if listed, signedIn, listErr := c.listAccountsSignedIn(ctx); listErr == nil && listed && !signedIn {
@@ -620,7 +862,12 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		}
 	}
 	if err != nil {
-		if allowRefresh && !guard.Emitted() && renewable(err) && c.refresh != nil {
+		if !emittedContent && !toolCalled() {
+			if retried, retryErr := retryUploadCache(err); retried {
+				return retryErr
+			}
+		}
+		if allowRefresh && !guard.Emitted() && !toolCalled() && renewable(err) && c.refresh != nil {
 			return c.restream(ctx, version, request, emit)
 		}
 		return err
@@ -633,6 +880,10 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		snapshot.ModelMode = model.Mode
 		request.Conversation.Update(snapshot)
 	}
+	if taskTermsDone != nil {
+		<-taskTermsDone
+	}
+	c.emitTurnCompleteTelemetry(bootstrap, model)
 	return nil
 }
 
@@ -760,6 +1011,15 @@ func (c *Client) Models() []Model {
 	return bootstrap.Catalog.List()
 }
 
+// ChatThinkingLevels 返回与 model 同一 mode 与变体的普通对话模型可选思考强度
+func (c *Client) ChatThinkingLevels(model Model) []ThinkingLevel {
+	bootstrap, err := c.bootstrapSnapshot()
+	if err != nil {
+		return nil
+	}
+	return bootstrap.Catalog.ChatThinkingLevels(model)
+}
+
 // Email 返回首页 oPEP7c 给出的当前登录邮箱，访客会话与尚未初始化时为空
 func (c *Client) Email() string {
 	bootstrap, err := c.bootstrapSnapshot()
@@ -775,22 +1035,11 @@ func (c *Client) ResolveModel(id string) (Model, error) {
 	if err != nil {
 		return Model{}, err
 	}
-	return c.resolve(bootstrap.Catalog, id)
+	return bootstrap.Catalog.Resolve(id)
 }
 
-// resolve 按目录查找模型，目录中没有时按该账号目录同一位置上交替出现的当前 ID 查找
-func (c *Client) resolve(catalog ModelCatalog, id string) (Model, error) {
-	model, err := catalog.Resolve(id)
-	if err != nil {
-		if current, ok := alternateModel(c.accountID, id); ok {
-			return catalog.Resolve(current)
-		}
-	}
-	return model, err
-}
-
-func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap) (ModelCatalog, AccountTier, error) {
-	request := batchRequest{rpcID: "otAQ7b", payload: "[1]", sourcePath: "/app", language: catalogLanguage, extension: "[]"}
+func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap, reqID int64) (ModelCatalog, AccountTier, error) {
+	request := batchRequest{rpcID: "otAQ7b", payload: "[1]", sourcePath: "/app", language: catalogLanguage, extension: "[]", reqID: reqID}
 	payload, err := c.batchExecute(ctx, bootstrap, request)
 	if err != nil {
 		return ModelCatalog{}, AccountTier{}, err
@@ -801,6 +1050,7 @@ func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap) (Mo
 		if err := c.acceptTerms(ctx, bootstrap, mode); err != nil {
 			return ModelCatalog{}, AccountTier{}, fmt.Errorf("%w；同意服务条款失败：%v", c.accountStatusError(status), err)
 		}
+		request.reqID = 0
 		if payload, err = c.batchExecute(ctx, bootstrap, request); err != nil {
 			return ModelCatalog{}, AccountTier{}, err
 		}
@@ -815,7 +1065,100 @@ func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap) (Mo
 	if err != nil {
 		return ModelCatalog{}, AccountTier{}, err
 	}
+	if bootstrap.Language != "" && bootstrap.Language != catalogLanguage && slices.ContainsFunc(catalog.models, Model.checksName) {
+		request.language, request.reqID = bootstrap.Language, 0
+		payload, err := c.batchExecute(ctx, bootstrap, request)
+		if err != nil {
+			return ModelCatalog{}, AccountTier{}, fmt.Errorf("读取账号界面语言下的模型目录: %w", err)
+		}
+		local, err := parseModelCatalog(payload)
+		if err != nil {
+			return ModelCatalog{}, AccountTier{}, fmt.Errorf("读取账号界面语言下的模型目录: %w", err)
+		}
+		catalog.localize(local)
+	}
 	return catalog, parseAccountTier(payload), nil
+}
+
+// temporaryModelName 返回账号当前的临时对话模型名（内存优先，其次账本记录，否则初始常量）
+func (c *Client) temporaryModelName() string {
+	c.bootstrapMu.RLock()
+	name := c.temporaryModel
+	c.bootstrapMu.RUnlock()
+	if name == "" {
+		name = RememberedTemporaryModel(c.accountID)
+	}
+	if name == "" {
+		return DefaultTemporaryModelName
+	}
+	return name
+}
+
+// recordTemporaryModel 更新账号记住的临时对话回报型号名、重建目录条目并持久化
+func (c *Client) recordTemporaryModel(name string) {
+	name = strings.TrimSpace(name)
+	if c.guest || name == "" || isMediaGeneratorModel(name) {
+		return
+	}
+	c.bootstrapMu.Lock()
+	if c.temporaryModel == name {
+		c.bootstrapMu.Unlock()
+		return
+	}
+	c.temporaryModel = name
+	if c.bootstrap != nil {
+		next := *c.bootstrap
+		next.Catalog = next.Catalog.withTemporaryModel(name)
+		if c.localMCP.ID != "" {
+			next.Catalog = next.Catalog.withCustomApp(c.localMCP)
+		}
+		c.bootstrap = &next
+	}
+	c.bootstrapMu.Unlock()
+	SaveTemporaryModel(c.accountID, name)
+}
+
+// renamedTo 重读账号的模型目录，报告 model 所在的 mode 与变体键在官网上的型号名是否已改为 name 的型号名；确认改名后同步更新账号目录快照
+func (c *Client) renamedTo(ctx context.Context, bootstrap Bootstrap, model Model, name string) bool {
+	catalog, _, err := c.fetchModelCatalog(ctx, bootstrap, 0)
+	if err != nil {
+		logging.Warn(c.accountID, "重读模型目录失败", "原因", err)
+		return false
+	}
+	for _, current := range catalog.models {
+		if current.Feature == 0 && current.Gem == "" && current.Mode == model.Mode && current.Variant == model.Variant {
+			model.ServedNames = current.ServedNames
+			if !model.answeredAs(name) {
+				return false
+			}
+			c.updateCatalog(catalog)
+			return true
+		}
+	}
+	return false
+}
+
+// updateCatalog 用重读得到的目录替换账号当前的目录快照，重新挂载临时对话与本机工具条目并通知模型名表
+func (c *Client) updateCatalog(catalog ModelCatalog) {
+	c.bootstrapMu.Lock()
+	if c.bootstrap != nil {
+		next := *c.bootstrap
+		next.Catalog = catalog
+		if !c.guest {
+			next.Catalog.addGems(c.bootstrap.Catalog.gems())
+			tempName := c.temporaryModel
+			if tempName == "" {
+				tempName = RememberedTemporaryModel(c.accountID)
+			}
+			next.Catalog = next.Catalog.withTemporaryModel(tempName)
+			if c.localMCP.ID != "" {
+				next.Catalog = next.Catalog.withCustomApp(c.localMCP)
+			}
+		}
+		c.bootstrap = &next
+	}
+	c.bootstrapMu.Unlock()
+	c.ObserveCatalog()
 }
 
 // acceptTerms 按官网前端在账号状态不可用时的流程同意服务条款：F6qrid 读取条款版本，读取失败时与页面一样按版本 0；UVb0T 发送条款版本、界面语言与首页 thykhd 令牌，mode 为目录默认模型的 mode
@@ -842,6 +1185,7 @@ func (c *Client) acceptTerms(ctx context.Context, bootstrap Bootstrap, mode int)
 var accountStatusReasons = map[int]string{
 	1014: "访问暂时受限",
 	1021: "账号访问被拒绝",
+	1033: "账号未通过信任校验",
 	1040: "需要在 Gemini 官网同意最新的服务条款",
 	1042: "服务条款已更新，需要在 Gemini 官网重新同意",
 	1054: "访问被家长或监护人阻止",
@@ -868,21 +1212,27 @@ func (c *Client) accountStatusError(status int) error {
 
 // rpcActions 是各 batchexecute RPC 的用途，写入错误消息代替 RPC 名
 var rpcActions = map[string]string{
-	"otAQ7b":       "读取模型目录",
-	preferencesRPC: "读取账号偏好",
-	"GPRiHf":       "读取账号异常状态",
-	listGemsRPC:    "读取 Gem 列表",
-	"NkpXw":        "通知官网停止生成",
-	"GzXR5e":       "删除网页会话",
-	"qWymEb":       "读取会话关联任务",
-	"Q4Gw3c":       "删除会话关联任务",
-	"F6qrid":       "读取服务条款版本",
-	"UVb0T":        "同意服务条款",
-	"L5adhe":       "保存账号偏好",
-	"c8o8Fe":       "读取原图下载地址",
-	"hNvQHb":       "读取会话中的回答",
-	speechRPC:      "生成朗读音频",
-	usageRPC:       "读取用量",
+	"otAQ7b":               "读取模型目录",
+	preferencesRPC:         "读取账号偏好",
+	"GPRiHf":               "读取账号异常状态",
+	listGemsRPC:            "读取 Gem 列表",
+	"NkpXw":                "通知官网停止生成",
+	"GzXR5e":               "删除网页会话",
+	"qWymEb":               "读取会话关联任务",
+	"Q4Gw3c":               "删除会话关联任务",
+	"F6qrid":               "读取服务条款版本",
+	"UVb0T":                "同意服务条款",
+	"L5adhe":               "保存账号偏好",
+	"c8o8Fe":               "读取原图下载地址",
+	"hNvQHb":               "读取会话中的回答",
+	speechRPC:              "生成朗读音频",
+	usageRPC:               "读取用量",
+	"PCck7e":               "发送回答回执",
+	customMCPEligibleRPC:   "检查自定义应用权限",
+	customMCPListRPC:       "列出自定义 MCP 应用",
+	customMCPGetRPC:        "读取自定义 MCP 应用详情",
+	customMCPDeleteRPC:     "删除自定义 MCP 应用",
+	customMCPPermissionRPC: "设置自定义 MCP 工具权限",
 }
 
 // batchRequest 是一次 batchexecute RPC 的参数，mode、variant 与 level 为页面当前选中的模型 mode、变体键与思考强度，页面加载阶段为零值
@@ -898,6 +1248,8 @@ type batchRequest struct {
 	// conversation 表示会话内请求，请求头第 7 槽写 Temporary Chat 状态，功能编号与生成请求相同重复两遍
 	conversation  bool
 	temporaryChat bool
+	// reqID 为预先分配的 _reqid，为 0 时由 postBatch 现时分配
+	reqID int64
 }
 
 // batchExecute 以页面 XHR 发送单个 batchexecute RPC 并返回其 payload
@@ -928,7 +1280,7 @@ func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchR
 	if err != nil {
 		return nil, err
 	}
-	req.URL.RawQuery = c.batchQuery(bootstrap, rpcID, call.sourcePath, call.language)
+	req.URL.RawQuery = c.batchQueryWithID(bootstrap, rpcID, call.sourcePath, call.language, call.reqID)
 	c.applyXHRHeaders(req)
 	header := buildGenericHeader(c.features(), call.language, c.clientID, bootstrap.BL, call.mode, call.variant, call.level)
 	if call.conversation {
@@ -955,6 +1307,7 @@ func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchR
 	if err != nil {
 		return nil, transportProtocolError(rpcActions[rpcID], err)
 	}
+	c.recordTelemetryRPC(rpcID)
 	return body, nil
 }
 
@@ -994,7 +1347,7 @@ func (c *Client) resolveRequestModel(catalog ModelCatalog, id string) (Model, er
 	if strings.TrimSpace(id) == "" {
 		return catalog.Default()
 	}
-	return c.resolve(catalog, id)
+	return catalog.Resolve(id)
 }
 
 func (c *Client) bootstrapSnapshot() (Bootstrap, error) {
@@ -1097,13 +1450,26 @@ func (c *Client) nextReqID() int64 {
 
 // frontendQuery 按官网页面的参数顺序返回 bl、f.sid、hl、_reqid、rt 查询串
 func (c *Client) frontendQuery(bootstrap Bootstrap, language string) string {
+	return c.frontendQueryWithID(bootstrap, language, 0)
+}
+
+// frontendQueryWithID 同 frontendQuery，reqID 非零时使用预先分配的 _reqid
+func (c *Client) frontendQueryWithID(bootstrap Bootstrap, language string, reqID int64) string {
+	if reqID == 0 {
+		reqID = c.nextReqID()
+	}
 	return "bl=" + url.QueryEscape(bootstrap.BL) + "&f.sid=" + url.QueryEscape(bootstrap.FSID) + "&hl=" + url.QueryEscape(language) +
-		"&_reqid=" + strconv.FormatInt(c.nextReqID(), 10) + "&rt=c"
+		"&_reqid=" + strconv.FormatInt(reqID, 10) + "&rt=c"
 }
 
 // batchQuery 按官网页面的参数顺序返回 batchexecute 查询串，rpcids 与 source-path 在 frontendQuery 的参数之前
 func (c *Client) batchQuery(bootstrap Bootstrap, rpcID, sourcePath, language string) string {
-	return "rpcids=" + url.QueryEscape(rpcID) + "&source-path=" + url.QueryEscape(c.pathPrefix+sourcePath) + "&" + c.frontendQuery(bootstrap, language)
+	return c.batchQueryWithID(bootstrap, rpcID, sourcePath, language, 0)
+}
+
+// batchQueryWithID 同 batchQuery，reqID 非零时使用预先分配的 _reqid
+func (c *Client) batchQueryWithID(bootstrap Bootstrap, rpcID, sourcePath, language string, reqID int64) string {
+	return "rpcids=" + url.QueryEscape(rpcID) + "&source-path=" + url.QueryEscape(c.pathPrefix+sourcePath) + "&" + c.frontendQueryWithID(bootstrap, language, reqID)
 }
 
 // pageTimer 是官网页面的 TimeUsageTracker，按 performance.now 的 0.1 ms 精度累计自上一个带计时的请求起的时长
@@ -1162,15 +1528,16 @@ func (c *Client) refreshCookies(ctx context.Context, version uint64) error {
 	}
 	c.cookieVersion.Add(1)
 	logging.Info(c.accountID, "账号认证续签完成", "耗时", time.Since(started))
-	c.cookieMu.Lock()
-	snapshot := c.cookieSnapshotLocked()
-	c.cookieMu.Unlock()
-	if c.save != nil {
-		if err := c.save(snapshot); err != nil {
-			return retryableProtocolError(fmt.Sprintf("保存续签的 Cookie 失败: %v", err), err)
-		}
+	if err := c.saveLatestCookies(); err != nil {
+		return retryableProtocolError(fmt.Sprintf("保存续签的 Cookie 失败: %v", err), err)
 	}
 	return nil
+}
+
+// SetRefresh 设置认证失效时续签 Cookie 的函数
+// 只在客户端交给账号池之前调用
+func (c *Client) SetRefresh(refresh func(context.Context) ([]Cookie, error)) {
+	c.refresh = refresh
 }
 
 // tracedReader 把读取到的上游响应字节计入请求跟踪
@@ -1196,8 +1563,9 @@ func formatBytes(size int) string {
 	return fmt.Sprintf("%d B", size)
 }
 
-// CloseIdleConnections 关闭协议客户端的空闲连接
+// CloseIdleConnections 停止后台统计上报并关闭协议客户端的空闲连接
 func (c *Client) CloseIdleConnections() {
+	c.stopTelemetry()
 	c.httpClient.CloseIdleConnections()
 	c.mediaClient.CloseIdleConnections()
 }
@@ -1236,10 +1604,10 @@ func (c *Client) freeTier() bool {
 	return !c.guest && c.Tier() == "free"
 }
 
-// isAuthenticationError 判断错误是否为上游 HTTP 401、403 或 batchexecute 帧内状态 7；公开状态为 403 的 BardErrorInfo 1060 是出口 IP 限制，不属于认证错误
+// isAuthenticationError 判断错误是否为上游 HTTP 401、403 或 batchexecute 帧内状态 7；公开状态为 403 的 BardErrorInfo 1060（出口 IP 限制）与 1061（当前账号不支持该模型或功能）不属于认证错误
 func isAuthenticationError(err error) bool {
 	var protocolErr *ProtocolError
-	return errors.As(err, &protocolErr) && protocolErr.Code != 1060 && (protocolErr.HTTPStatus == http.StatusUnauthorized || protocolErr.HTTPStatus == http.StatusForbidden)
+	return errors.As(err, &protocolErr) && protocolErr.Code != 1060 && protocolErr.Code != 1061 && (protocolErr.HTTPStatus == http.StatusUnauthorized || protocolErr.HTTPStatus == http.StatusForbidden)
 }
 
 func newProtocolID() (string, error) {
@@ -1288,10 +1656,21 @@ func responseStatusError(resp *http.Response, operation string) *ProtocolError {
 	if err == nil && location.Hostname() == resp.Request.URL.Hostname() && strings.HasPrefix(resp.Request.URL.Path, "/u/") {
 		return &ProtocolError{
 			HTTPStatus: http.StatusUnauthorized, Code: http.StatusUnauthorized, Retryable: true, Cause: ErrSignedOut,
-			Message: fmt.Sprintf("%s时 %s 重定向到 %s，Cookie 会话中没有该账号序号：在浏览器中确认该账号仍处于登录状态后重新导入这个账号", operation, resp.Request.URL.Path, location.Path),
+			Message: fmt.Sprintf("%s时 %s 重定向到 %s，Cookie 会话中没有该账号序号：在浏览器中确认该账号仍处于登录状态后重新导入这个账号", whenPrefix(operation), resp.Request.URL.Path, location.Path),
 		}
 	}
 	return httpStatusError(resp.StatusCode, operation)
+}
+
+// whenPrefix 返回接在“时”前的动作描述，动作以 ASCII 字母或数字结尾时补一个空格
+func whenPrefix(operation string) string {
+	if n := len(operation); n > 0 {
+		last := operation[n-1]
+		if last >= '0' && last <= '9' || last >= 'A' && last <= 'Z' || last >= 'a' && last <= 'z' {
+			return operation + " "
+		}
+	}
+	return operation
 }
 
 // httpStatusError 把上游 HTTP 状态转为协议错误，401、403 表示账号会话失效
@@ -1299,7 +1678,7 @@ func httpStatusError(status int, operation string) *ProtocolError {
 	err := &ProtocolError{
 		HTTPStatus: status,
 		Code:       status,
-		Message:    fmt.Sprintf("%s时官网返回 HTTP %d", operation, status),
+		Message:    fmt.Sprintf("%s时官网返回 HTTP %d", whenPrefix(operation), status),
 		Retryable:  status == 401 || status == 403 || status == 429 || status >= 500,
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
@@ -1332,20 +1711,28 @@ func transportProtocolError(operation string, err error) error {
 	if errors.As(err, &urlErr) {
 		cause = urlErr.Err
 	}
-	return retryableProtocolError(fmt.Sprintf("%s时网络连接出错: %v", operation, cause), errors.Join(ErrTransport, err))
+	return retryableProtocolError(fmt.Sprintf("%s时网络连接出错: %v", whenPrefix(operation), cause), errors.Join(ErrTransport, err))
 }
 
 // rpcStatusError 把没有载荷的 wrb.fr 记录第 5 项的 RPC 状态转为协议错误，operation 为该 RPC 的用途；会话失效时状态为 7（PERMISSION_DENIED），按 HTTP 403 处理；消息只带状态码，不带 RPC 名与原始数组
 func rpcStatusError(operation string, record []any) *ProtocolError {
 	status, _ := arrayAt(record, 5)
 	code, ok := intAt(status, 0)
+	if code == 3 {
+		return &ProtocolError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       http.StatusBadRequest,
+			Retryable:  false,
+			Message:    fmt.Sprintf("%s时请求参数被官网拒绝（状态码 3）", whenPrefix(operation)),
+		}
+	}
 	if code == 7 {
 		return httpStatusError(http.StatusForbidden, operation)
 	}
 	if !ok {
-		return retryableProtocolError(operation+"时官网没有返回数据", nil)
+		return retryableProtocolError(whenPrefix(operation)+"时官网没有返回数据", nil)
 	}
-	return retryableProtocolError(fmt.Sprintf("%s时官网没有返回数据，状态码 %d", operation, code), nil)
+	return retryableProtocolError(fmt.Sprintf("%s时官网没有返回数据，状态码 %d", whenPrefix(operation), code), nil)
 }
 
 func retryableProtocolError(message string, cause error) *ProtocolError {

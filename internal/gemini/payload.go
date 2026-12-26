@@ -12,7 +12,11 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 		}
 		attachments = values
 	}
-	message := []any{"", 0, nil, attachments, nil, nil, 0}
+	promptText := ""
+	if request.researchConfirm || request.CustomAppID != "" {
+		promptText = request.Prompt
+	}
+	message := []any{promptText, 0, nil, attachments, nil, nil, 0}
 	switch {
 	case request.Feature == FeatureVideo:
 		orientation, duration := 1, any(nil)
@@ -22,7 +26,30 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 		if request.tools != nil && request.tools.durationOrder > 0 {
 			duration = request.tools.durationOrder
 		}
-		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, []any{[]any{nil, nil, duration, orientation}}})
+		if request.FormatOption == 66 {
+			videoOpt := []any{nil, nil, nil, orientation, 1}
+			mediaBox := []any{videoOpt, nil, nil, nil, nil, nil, nil, nil, nil, nil, 3}
+			message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, mediaBox})
+		} else {
+			message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, []any{[]any{nil, nil, duration, orientation}}})
+		}
+	case request.Feature == FeatureImage && (request.FormatOption == 64 || request.tools != nil && request.tools.count > 0):
+		var ratio, format, count any
+		if request.tools != nil && request.tools.aspectRatio != "" {
+			ratio = request.tools.aspectRatio
+		}
+		if request.FormatOption == 64 {
+			format = 1
+		}
+		if request.tools != nil && request.tools.count > 0 {
+			count = request.tools.count
+		}
+		imageOpt := []any{nil, ratio, format}
+		if count != nil {
+			imageOpt = append(imageOpt, count)
+		}
+		mediaBox := []any{nil, imageOpt, nil, nil, nil, nil, nil, nil, nil, nil, 3}
+		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, mediaBox})
 	case request.Feature == FeatureDeepResearch:
 		message = append(message, nil, nil, []any{nil, nil, nil, nil, nil, nil, []any{}})
 	case request.tools != nil && request.tools.aspectRatio != "":
@@ -49,6 +76,9 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 	inner[4] = contextID
 	inner[6] = []any{0}
 	inner[7] = 1
+	if request.CustomAppID != "" {
+		inner[9] = []any{[]any{customMCPExtensionPrefix + request.CustomAppID, request.CustomAppName}}
+	}
 	inner[10] = 1
 	inner[11] = 0
 	inner[18] = 0
@@ -84,7 +114,7 @@ func buildGeneratePayload(request GenerateRequest, language string, preferences 
 	inner[61] = []any{}
 	if request.personalIntelligence {
 		inner[67] = 1
-		if temporaryChat {
+		if temporaryChat || request.FormatOption != 0 || request.Feature == FeatureDeepResearch && !request.researchConfirm || request.tools != nil && request.tools.count > 0 {
 			inner[67] = 0
 		}
 	}

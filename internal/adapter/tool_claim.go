@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // toolQuotaClaims 匹配声称工具调用次数用尽、为零或工具无法调用的句子：用尽、零或否定标记与工具名词出现在同一句
@@ -18,6 +19,12 @@ var toolQuotaClaims = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(maximum|max) (allowed |number of )?(tool|function)[ -]?(calls?|uses?|usage)[^.!?\n]{0,30}(reached|exhausted|exceeded|hit)`),
 	regexp.MustCompile(`(?i)(reached|hit|exceeded) the (maximum|max|limit)[^.!?\n]{0,30}(tool|function)[ -]?(calls?|uses?)`),
 	regexp.MustCompile(`(?i)(no|zero|0) (more |remaining )?(tool|function)[ -]?calls? (left|remaining|available)`),
+	// 乌克兰语
+	regexp.MustCompile(`(?i)(вичерпа[\p{L}]*|досягн[\p{L}]*|закінчи[\p{L}]*|використа[\p{L}]*)[^.!?\n]{0,20}(ліміт[\p{L}]*|кількіст[\p{L}]*|квот[\p{L}]*)[^.!?\n]{0,30}(виклик[\p{L}]*|інструмент[\p{L}]*|функці[\p{L}]*)`),
+	regexp.MustCompile(`(?i)(ліміт[\p{L}]*|квот[\p{L}]*)[^.!?\n]{0,30}(виклик[\p{L}]*|інструмент[\p{L}]*|функці[\p{L}]*)[^.!?\n]{0,30}(вичерпа[\p{L}]*|досягн[\p{L}]*|закінчи[\p{L}]*|використа[\p{L}]*|скінчи[\p{L}]*)`),
+	// 俄语
+	regexp.MustCompile(`(?i)(исчерпа[\p{L}]*|достигн[\p{L}]*|законч[\p{L}]*|израсходова[\p{L}]*)[^.!?\n]{0,20}(лимит[\p{L}]*|квот[\p{L}]*)[^.!?\n]{0,30}(вызов[\p{L}]*|инструмент[\p{L}]*|функци[\p{L}]*)`),
+	regexp.MustCompile(`(?i)(лимит[\p{L}]*|квот[\p{L}]*)[^.!?\n]{0,30}(вызов[\p{L}]*|инструмент[\p{L}]*|функци[\p{L}]*)[^.!?\n]{0,30}(исчерпа[\p{L}]*|достигн[\p{L}]*|законч[\p{L}]*|израсходова[\p{L}]*)`),
 }
 
 // toolRefusalPredicate 匹配自称无法访问或执行的谓语，否定词与动作之间允许一段不跨分句的状语
@@ -37,9 +44,9 @@ func misreportsTools(text string) bool {
 	return len([]rune(text)) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text) && toolRefusalTarget.MatchString(text)
 }
 
-// toolExcuseOpening 报告正文开头是否出现了声称或拒答的谓语，出现时扣住正文直到回答结束再判定
-func toolExcuseOpening(text string) bool {
-	return matches(toolQuotaClaims, text) || toolRefusalPredicate.MatchString(text)
+// toolRefusalOpening 报告不超过 toolRefusalMaxRunes 个字符的正文开头是否出现了拒答的谓语
+func toolRefusalOpening(text string) bool {
+	return utf8.RuneCountInString(text) <= toolRefusalMaxRunes && toolRefusalPredicate.MatchString(text)
 }
 
 // toolCorrection 返回重新生成时附在提示词末尾的纠正说明，列出本次请求的真实工具名

@@ -50,7 +50,7 @@ func (c *Client) deepResearch(ctx context.Context, request GenerateRequest, mode
 	if err := c.stream(ctx, confirm, thoughts.turn, true); err != nil {
 		return err
 	}
-	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), thoughts.progress, nil, emit)
+	return c.awaitTurn(ctx, request.Conversation, nil, model, model.thinkingLevel(request.ThinkingLevel), thoughts.progress, nil, newReportFailureTextGuard(emit).Emit)
 }
 
 // researchThoughts 把 Deep Research 计划轮与确认轮的正文、研究进度转成思考增量
@@ -110,27 +110,48 @@ func (r *researchThoughts) progress(candidate []any) error {
 	return nil
 }
 
+// turnDecodedError 表示 hNvQHb 已取回本轮回答，但在解码或模型核对阶段返回了明确错误
+type turnDecodedError struct {
+	err error
+}
+
+func (e *turnDecodedError) Error() string { return e.err.Error() }
+func (e *turnDecodedError) Unwrap() error { return e.err }
+
 // awaitTurn 以 hNvQHb 轮询会话中本轮回答，读到后按生成流解析该回答：调用方仍持有账号请求槽时轮询期间让出、返回前重新占用并调用让出协调器的恢复函数，请求槽已被首事件等待让出时保持让出；连续 turnMissingPolls 次读不到本轮回答时返回可重试错误；decoder 为已输出部分回答的生成流解码器，为 nil 时从头输出；progress 接收进行中的候选，researchConfirm 非空时写入该回答计划卡片的确认按钮文字
 func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decoder *FrameDecoder, model Model, level ThinkingLevel, progress func([]any) error, researchConfirm *string, emit func(Event) error) error {
 	trace := logging.FromContext(ctx)
 	trace.Background(model.ID)
 	alreadyReleased := false
+	hasCtrl := false
 	restore := func() {}
 	if ctrl, ok := ctx.Value(slotYieldContextKey{}).(SlotYieldController); ok && ctrl != nil {
 		restore, alreadyReleased = ctrl()
+		hasCtrl = true
 	}
 	if alreadyReleased {
 		defer restore()
 	} else {
 		c.releaseRequest()
 		defer func() {
+			if hasCtrl {
+				if ctx.Err() != nil {
+					return
+				}
+				c.busy.Add(1)
+				if err := c.requestSlot.Acquire(ctx, 1); err != nil {
+					c.busy.Add(-1)
+					return
+				}
+				restore()
+				return
+			}
 			c.busy.Add(1)
 			_ = c.requestSlot.Acquire(context.Background(), 1)
-			restore()
 		}()
 	}
 	session := state.Snapshot()
-	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4}, nil, 1})
+	request, err := json.Marshal([]any{session.CID, 10, nil, 1, []any{0}, []any{4, 12}, nil, 1})
 	if err != nil {
 		return err
 	}
@@ -202,7 +223,10 @@ func (c *Client) awaitTurn(ctx context.Context, state *ConversationState, decode
 			if researchConfirm != nil {
 				*researchConfirm = decoder.researchConfirm
 			}
-			return err
+			if err != nil {
+				return &turnDecodedError{err: err}
+			}
+			return nil
 		}
 	}
 }

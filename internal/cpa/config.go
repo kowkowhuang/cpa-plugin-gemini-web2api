@@ -2,15 +2,77 @@ package cpa
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/app"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/chromeauth"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"gopkg.in/yaml.v3"
 )
+
+// ModelMappingValue accepts both YAML/JSON maps (e.g. {"alias": "target"}) and
+// comma-separated "alias:target" strings for backwards compatibility.
+type ModelMappingValue map[string]string
+
+func (m *ModelMappingValue) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil || value.Tag == "!!null" {
+		*m = nil
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode {
+		trimmed := strings.TrimSpace(value.Value)
+		if trimmed == "" {
+			*m = nil
+			return nil
+		}
+		parsed, err := config.ParseModelMapping(trimmed)
+		if err != nil {
+			return err
+		}
+		*m = parsed
+		return nil
+	}
+	var dict map[string]string
+	if err := value.Decode(&dict); err != nil {
+		return err
+	}
+	*m = dict
+	return nil
+}
+
+func (m *ModelMappingValue) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*m = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		if strings.TrimSpace(s) == "" {
+			*m = nil
+			return nil
+		}
+		parsed, err := config.ParseModelMapping(s)
+		if err != nil {
+			return err
+		}
+		*m = parsed
+		return nil
+	}
+	var dict map[string]string
+	if err := json.Unmarshal(data, &dict); err != nil {
+		return err
+	}
+	*m = dict
+	return nil
+}
 
 const (
 	PluginID   = "gemini-web2api"
@@ -27,7 +89,7 @@ type PluginConfig struct {
 	SaveHistory           *bool             `json:"save_history" yaml:"save_history"`
 	ContinueSession       *bool             `json:"continue_session" yaml:"continue_session"`
 	GuestEnabled          *bool             `json:"guest_enabled" yaml:"guest_enabled"`
-	ModelMapping          string            `json:"model_mapping" yaml:"model_mapping"`
+	ModelMapping          ModelMappingValue `json:"model_mapping" yaml:"model_mapping"`
 	ModelAliases          map[string]string `json:"model_aliases" yaml:"model_aliases"`
 	HiddenModels          *string           `json:"hidden_models" yaml:"hidden_models"`
 	AccountCooldown       string            `json:"account_cooldown" yaml:"account_cooldown"`
@@ -35,6 +97,11 @@ type PluginConfig struct {
 	InitTimeout           string            `json:"init_timeout" yaml:"init_timeout"`
 	FirstEventHedge       string            `json:"first_event_hedge" yaml:"first_event_hedge"`
 	FirstEventHedgeModels string            `json:"first_event_hedge_models" yaml:"first_event_hedge_models"`
+	FirstEventTimeout     string            `json:"first_event_timeout" yaml:"first_event_timeout"`
+	MaxAccountSwitches    *int              `json:"max_account_switches" yaml:"max_account_switches"`
+	MaxQuotaSwitches      string            `json:"max_quota_switches" yaml:"max_quota_switches"`
+	AccountSwitchInterval string            `json:"account_switch_interval" yaml:"account_switch_interval"`
+	TaskThinking          *bool             `json:"task_thinking" yaml:"task_thinking"`
 	PerAccountConcurrency *int              `json:"per_account_concurrency" yaml:"per_account_concurrency"`
 	RoutingStrategy       string            `json:"routing_strategy" yaml:"routing_strategy"`
 	AccountOrder          string            `json:"account_order" yaml:"account_order"`
@@ -49,6 +116,9 @@ type PluginConfig struct {
 	StreamToolTextEarly   *bool             `json:"stream_tool_text_early" yaml:"stream_tool_text_early"`
 	FakeStream            *bool             `json:"fake_stream" yaml:"fake_stream"`
 	ModelPrefix           string            `json:"model_prefix" yaml:"model_prefix"`
+	LoginBrowser          string            `json:"login_browser" yaml:"login_browser"`
+	CamoufoxPath          string            `json:"camoufox_path" yaml:"camoufox_path"`
+	ChromePath            string            `json:"chrome_path" yaml:"chrome_path"`
 	Options               *PluginConfig     `json:"options,omitempty" yaml:"options,omitempty"`
 }
 
@@ -67,8 +137,10 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	var pcfg PluginConfig
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed != "" && trimmed != "null" && trimmed != "{}" {
-		if err := yaml.Unmarshal(raw, &pcfg); err != nil {
-			_ = json.Unmarshal(raw, &pcfg)
+		if yamlErr := yaml.Unmarshal(raw, &pcfg); yamlErr != nil {
+			if jsonErr := json.Unmarshal(raw, &pcfg); jsonErr != nil {
+				return PluginConfig{}, config.Config{}, "", fmt.Errorf("parse plugin config: %w", yamlErr)
+			}
 		}
 		if pcfg.Options != nil {
 			opt := *pcfg.Options
@@ -90,7 +162,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			if pcfg.GuestEnabled == nil {
 				pcfg.GuestEnabled = opt.GuestEnabled
 			}
-			if pcfg.ModelMapping == "" {
+			if len(pcfg.ModelMapping) == 0 {
 				pcfg.ModelMapping = opt.ModelMapping
 			}
 			if len(pcfg.ModelAliases) == 0 {
@@ -113,6 +185,21 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.FirstEventHedgeModels == "" {
 				pcfg.FirstEventHedgeModels = opt.FirstEventHedgeModels
+			}
+			if pcfg.FirstEventTimeout == "" {
+				pcfg.FirstEventTimeout = opt.FirstEventTimeout
+			}
+			if pcfg.MaxAccountSwitches == nil {
+				pcfg.MaxAccountSwitches = opt.MaxAccountSwitches
+			}
+			if pcfg.MaxQuotaSwitches == "" {
+				pcfg.MaxQuotaSwitches = opt.MaxQuotaSwitches
+			}
+			if pcfg.AccountSwitchInterval == "" {
+				pcfg.AccountSwitchInterval = opt.AccountSwitchInterval
+			}
+			if pcfg.TaskThinking == nil {
+				pcfg.TaskThinking = opt.TaskThinking
 			}
 			if pcfg.PerAccountConcurrency == nil {
 				pcfg.PerAccountConcurrency = opt.PerAccountConcurrency
@@ -155,6 +242,15 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 			}
 			if pcfg.ModelPrefix == "" {
 				pcfg.ModelPrefix = opt.ModelPrefix
+			}
+			if pcfg.LoginBrowser == "" {
+				pcfg.LoginBrowser = opt.LoginBrowser
+			}
+			if pcfg.CamoufoxPath == "" {
+				pcfg.CamoufoxPath = opt.CamoufoxPath
+			}
+			if pcfg.ChromePath == "" {
+				pcfg.ChromePath = opt.ChromePath
 			}
 		}
 	}
@@ -212,11 +308,27 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 
 	firstEventHedge := strings.ToLower(strings.TrimSpace(pcfg.FirstEventHedge))
 	if firstEventHedge == "" {
-		firstEventHedge = "auto"
+		firstEventHedge = config.Defaults["FIRST_EVENT_HEDGE"]
 	}
 	firstEventHedgeModels := config.SplitList(config.Defaults["FIRST_EVENT_HEDGE_MODELS"])
 	if s := strings.TrimSpace(pcfg.FirstEventHedgeModels); s != "" {
 		firstEventHedgeModels = config.SplitList(s)
+	}
+	firstEventTimeout := strings.ToLower(strings.TrimSpace(pcfg.FirstEventTimeout))
+	if firstEventTimeout == "" {
+		firstEventTimeout = config.Defaults["FIRST_EVENT_TIMEOUT"]
+	}
+	maxAccountSwitches := -1
+	if pcfg.MaxAccountSwitches != nil && *pcfg.MaxAccountSwitches >= 0 {
+		maxAccountSwitches = *pcfg.MaxAccountSwitches
+	}
+	maxQuotaSwitches := strings.ToLower(strings.TrimSpace(pcfg.MaxQuotaSwitches))
+	if maxQuotaSwitches == "" {
+		maxQuotaSwitches = config.Defaults["MAX_QUOTA_SWITCHES"]
+	}
+	accountSwitchInterval := strings.ToLower(strings.TrimSpace(pcfg.AccountSwitchInterval))
+	if accountSwitchInterval == "" {
+		accountSwitchInterval = config.Defaults["ACCOUNT_SWITCH_INTERVAL"]
 	}
 	concurrency := 2
 	if pcfg.PerAccountConcurrency != nil && *pcfg.PerAccountConcurrency > 0 {
@@ -241,11 +353,11 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	}
 
 	modelMapping := make(map[string]string)
-	if s := strings.TrimSpace(pcfg.ModelMapping); s != "" {
-		if parsed, err := config.ParseModelMapping(s); err == nil {
-			for k, v := range parsed {
-				modelMapping[k] = v
-			}
+	for k, v := range pcfg.ModelMapping {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k != "" && v != "" {
+			modelMapping[k] = v
 		}
 	}
 	for k, v := range pcfg.ModelAliases {
@@ -277,13 +389,18 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 		InitTimeout:           initTimeout,
 		FirstEventHedge:       firstEventHedge,
 		FirstEventHedgeModels: firstEventHedgeModels,
+		FirstEventTimeout:     firstEventTimeout,
+		MaxAccountSwitches:    maxAccountSwitches,
+		MaxQuotaSwitches:      maxQuotaSwitches,
+		AccountSwitchInterval: accountSwitchInterval,
 		AccountOrder:          accountOrder,
 		ModelAccounts:         modelAccounts,
 		ModelMapping:          modelMapping,
 		HiddenModels:          hiddenModels,
 		SaveHistory:           boolOrDefault(pcfg.SaveHistory, false),
 		ContinueSession:       boolOrDefault(pcfg.ContinueSession, false),
-		NonstreamKeepalive:    true,
+		TaskThinking:          boolOrDefault(pcfg.TaskThinking, false),
+		NonstreamKeepalive:    false, // In-process httptest.NewRecorder buffers responses; keepalive newlines lock status 200 after 10s
 		FakeStream:            boolOrDefault(pcfg.FakeStream, false),
 		StreamToolTextEarly:   boolOrDefault(pcfg.StreamToolTextEarly, false),
 		LogLevel:              logLevel,
@@ -297,6 +414,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, string, error) 
 	pcfg.DataDir = dataDir
 	pcfg.AccountsDir = accountsDir
 	pcfg.ModelPrefix = strings.TrimSpace(pcfg.ModelPrefix)
+	pcfg.LoginBrowser = chromeauth.NormalizeBrowserPreference(pcfg.LoginBrowser)
+	pcfg.CamoufoxPath = strings.TrimSpace(pcfg.CamoufoxPath)
+	pcfg.ChromePath = strings.TrimSpace(pcfg.ChromePath)
 	return pcfg, cfg, dataDir, nil
 }
 

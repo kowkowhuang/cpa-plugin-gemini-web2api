@@ -2,6 +2,7 @@ package cpa
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
@@ -180,7 +181,7 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 	if rt, err := p.Runtime(); err == nil {
 		if accountID != "" && accountID != gemini.GuestID {
 			if st := findPoolAccountStatus(rt, accountID); st != nil && st.State == "initializing" {
-				rt.Accounts.WaitFirstInit(p.ctx, st.AccountID)
+				rt.Accounts.WaitFirstInit(p.baseContext(), st.AccountID)
 			}
 			if client := rt.Pool.Client(accountID); client != nil {
 				byID := make(map[string]adapter.CatalogModel)
@@ -250,7 +251,7 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 					for _, old := range olds {
 						rename := renames[old]
 						target, ok := byID[rename.Current]
-						if _, exists := byID[old]; !ok || exists || target.Hash != rename.Hash || config.IsModelHidden(old, false) {
+						if _, exists := byID[old]; !ok || exists || !slices.Contains(gemini.SameModelIDs(rename.Current), old) || config.IsModelHidden(old, false) {
 							continue
 						}
 						target.ID, target.AliasOf, target.Default = old, rename.Current, false
@@ -422,6 +423,28 @@ func defaultFallbackModels() []adapter.CatalogModel {
 				Description:  "Gemini Web video generation",
 				Capabilities: []string{"video"},
 				Feature:      gemini.FeatureVideo,
+			},
+			MinInputTokenLimit: 32768,
+			MaxInputTokenLimit: 32768,
+		},
+		{
+			Model: gemini.Model{
+				ID:           "gemini-gif",
+				DisplayName:  "Animated GIF",
+				Description:  "Gemini Web animated GIF generation",
+				Capabilities: []string{"image"},
+				FormatOption: 64,
+			},
+			MinInputTokenLimit: 32768,
+			MaxInputTokenLimit: 32768,
+		},
+		{
+			Model: gemini.Model{
+				ID:           "gemini-video-gif",
+				DisplayName:  "Video GIF",
+				Description:  "Gemini Web video GIF generation",
+				Capabilities: []string{"image"},
+				FormatOption: 66,
 			},
 			MinInputTokenLimit: 32768,
 			MaxInputTokenLimit: 32768,

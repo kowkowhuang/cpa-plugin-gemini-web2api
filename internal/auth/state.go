@@ -46,13 +46,12 @@ type BoundSession struct {
 
 // Metadata 保存账号固定身份
 type Metadata struct {
-	ID       string       `json:"id"`
-	Proxy    string       `json:"proxy,omitempty"`
-	Source   ImportSource `json:"source,omitempty"`
-	Language string       `json:"language,omitempty"`
-	AuthUser int          `json:"authUser,omitempty"`
-	// Chrome 是账号绑定的 Chrome 主版本，生成、轮换与续签请求都以该版本的身份发出
-	Chrome         int            `json:"chrome,omitempty"`
+	ID             string         `json:"id"`
+	Email          string         `json:"email,omitempty"`
+	Proxy          string         `json:"proxy,omitempty"`
+	Source         ImportSource   `json:"source,omitempty"`
+	Language       string         `json:"language,omitempty"`
+	AuthUser       int            `json:"authUser,omitempty"`
 	OAuth          *OAuthMaterial `json:"oauth,omitempty"`
 	BoundSession   *BoundSession  `json:"boundSession,omitempty"`
 	PairingRenewal string         `json:"pairingRenewal,omitempty"`
@@ -73,6 +72,8 @@ type LoadedAccount struct {
 	Source       gemini.AccountSource
 	OAuth        *OAuthMaterial
 	BoundSession *BoundSession
+	// Browser 为导入来源浏览器标识（如 camoufox、chrome-incognito、cookie-header）
+	Browser string
 	// Profile 为 Chrome 导入的 Profile 目录名，Cookie Header 导入时为空
 	Profile  string
 	Disabled bool
@@ -81,9 +82,10 @@ type LoadedAccount struct {
 
 // File 管理一个可原子写回的认证状态文件
 type File struct {
-	path  string
-	state StorageState
-	mu    sync.Mutex
+	path     string
+	state    StorageState
+	detached bool
+	mu       sync.Mutex
 }
 
 // LoadFiles 加载全部认证状态文件
@@ -143,7 +145,7 @@ func expandPaths(paths []string) ([]string, error) {
 	return result, nil
 }
 
-// Load 读取一个认证状态文件，账号没有版本池中的 Chrome 版本时按各版本占比分配一个并写回
+// Load 读取一个认证状态文件
 func Load(path string) (*File, error) {
 	absPath, err := filepath.Abs(strings.TrimSpace(path))
 	if err != nil {
@@ -167,14 +169,7 @@ func Load(path string) (*File, error) {
 	if strings.TrimSpace(state.Metadata.ID) == "" {
 		state.Metadata.ID = accountIDFromPath(absPath)
 	}
-	file := &File{path: absPath, state: state}
-	if !gemini.IsChromeVersion(state.Metadata.Chrome) {
-		file.state.Metadata.Chrome = gemini.PickChromeVersion()
-		if err := file.Write(); err != nil {
-			return nil, err
-		}
-	}
-	return file, nil
+	return &File{path: absPath, state: state}, nil
 }
 
 func accountIDFromPath(path string) string {
@@ -185,11 +180,11 @@ func accountIDFromPath(path string) string {
 	return name
 }
 
-// Inherit 让本次导入的 metadata 沿用 path 处已导入账号的停用标记、Chrome 版本、配对续签摘要与未重新填写的固定代理
+// Inherit 让本次导入的 metadata 沿用 path 处已导入账号的邮箱、停用标记、配对续签摘要与未重新填写的固定代理
 func Inherit(path string, metadata Metadata) Metadata {
 	if previous, err := Load(path); err == nil {
+		metadata.Email = cmp.Or(metadata.Email, previous.state.Metadata.Email)
 		metadata.Disabled = previous.state.Metadata.Disabled
-		metadata.Chrome = previous.state.Metadata.Chrome
 		metadata.PairingRenewal = previous.state.Metadata.PairingRenewal
 		metadata.Proxy = cmp.Or(metadata.Proxy, previous.state.Metadata.Proxy)
 	}
@@ -232,13 +227,14 @@ func (f *File) Account() LoadedAccount {
 		Cookies:  GeminiCookies(f.state.Cookies),
 		Language: f.state.Metadata.Language,
 		AuthUser: f.state.Metadata.AuthUser,
-		Chrome:   f.state.Metadata.Chrome,
+		Chrome:   gemini.ChromeVersion(f.state.Metadata.ID),
 	}
 	source.Save = f.SaveCookies
 	return LoadedAccount{
 		ID: source.ID, ProxyURL: proxyURL, Source: source,
 		OAuth: f.state.Metadata.OAuth, BoundSession: f.state.Metadata.BoundSession,
-		Profile: f.state.Metadata.Source.Profile, Disabled: f.state.Metadata.Disabled, File: f,
+		Browser: f.state.Metadata.Source.Browser, Profile: f.state.Metadata.Source.Profile,
+		Disabled: f.state.Metadata.Disabled, File: f,
 	}
 }
 
@@ -254,20 +250,30 @@ func (f *File) Metadata() Metadata {
 	return f.state.Metadata
 }
 
-// SetDisabled 修改账号停用标记并写回
+// SetDisabled 修改账号停用标记并写回；写盘失败时恢复内存状态
 func (f *File) SetDisabled(disabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	prev := f.state.Metadata.Disabled
 	f.state.Metadata.Disabled = disabled
-	return f.writeLocked()
+	if err := f.writeLocked(); err != nil {
+		f.state.Metadata.Disabled = prev
+		return err
+	}
+	return nil
 }
 
-// SetProxy 修改账号固定代理并写回，空值表示从代理池分配，direct 表示直连
+// SetProxy 修改账号固定代理并写回，空值表示从代理池分配，direct 表示直连；写盘失败时恢复内存状态
 func (f *File) SetProxy(proxy string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	prev := f.state.Metadata.Proxy
 	f.state.Metadata.Proxy = strings.TrimSpace(proxy)
-	return f.writeLocked()
+	if err := f.writeLocked(); err != nil {
+		f.state.Metadata.Proxy = prev
+		return err
+	}
+	return nil
 }
 
 // SetOAuthAndBound 更新续签材料、DBSC 会话登记与来源 Profile 并写回
@@ -304,7 +310,17 @@ func (f *File) SaveCookies(cookies []gemini.Cookie) error {
 	return f.writeLocked()
 }
 
+// Detach 阻止该文件实例继续向磁盘写回，用于账号删除或认证状态被替换后拦截在途请求的写回
+func (f *File) Detach() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.detached = true
+}
+
 func (f *File) writeLocked() error {
+	if f.detached {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
 		return fmt.Errorf("创建认证状态目录: %w", err)
 	}
