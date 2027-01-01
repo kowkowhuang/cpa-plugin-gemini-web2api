@@ -49,6 +49,7 @@ const channelCommitted = "response_committed"
 // channel 是一次生成使用的 processSession 会话
 type channel struct {
 	client     *Client
+	transport  ResidentChannelTransport
 	gsessionid string
 	sid        string
 
@@ -61,6 +62,12 @@ type channel struct {
 	// responded 表示已取得第一个长轮询的响应头
 	responded bool
 }
+
+// maxChannelResumes 是 WebChannel 下行长轮询遭遇网络闪断时按 AID 自动续传的最大连续重连次数
+var maxChannelResumes = 3
+
+// channelResumeBaseDelay 是 WebChannel 断线续传的基础退避间隔（测试中可调短）
+var channelResumeBaseDelay = time.Second
 
 // streamRecord 是生成流中的一条记录：生成载荷、Bard 错误码、上游状态错误或本轮收尾
 type streamRecord struct {
@@ -82,7 +89,7 @@ func (c *Client) channelHeaders(bootstrap Bootstrap, modelHeader []byte, request
 		"X-Server-Token:"+bootstrap.ServerToken,
 		"x-goog-ext-525001261-bin:"+encode(modelHeader),
 		"x-goog-ext-73010989-bin:"+encode(encodeJSPB([]any{0})),
-		"x-goog-ext-525005358-bin:"+encode(encodeJSPB([]any{requestID, 1})),
+		"x-goog-ext-525005358-bin:"+encode(encodeJSPB([]any{requestID, c.requestSource()})),
 		"x-goog-ext-73010990-bin:"+encode(encodeJSPB([]any{0, 0, 0})),
 		"X-WebChannel-Content-Type:application/json+protobuf",
 	)
@@ -193,10 +200,24 @@ func (c *Client) channelRequest(ctx context.Context, method, query, body string,
 	return resp, nil
 }
 
-// openChannel 以握手请求建立 processSession 会话，headers 为与会话绑定的 $httpHeaders
+// openChannel 以握手请求建立 processSession 会话，headers 为与会话绑定的 $httpHeaders；若账号已挂载常驻浏览器通道则优先走真实 Chromium 传输，失败时透明回退 Go HTTP/2
 func (c *Client) openChannel(ctx context.Context, headers string) (*channel, error) {
 	rid := rand.IntN(100000)
 	query := "VER=8&RID=" + strconv.Itoa(rid) + "&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=" + channelEscape(headers) + "&zx=" + channelZX() + "&t=1"
+	if transport := c.residentTransport(); transport != nil {
+		res, err := transport.Open(ctx, query)
+		if err == nil && res.Status == http.StatusOK {
+			match := channelSessionPattern.FindSubmatch([]byte(res.Body))
+			if match != nil && res.GSessionID != "" {
+				return &channel{client: c, transport: transport, gsessionid: res.GSessionID, sid: string(match[1]), rid: rid + 1}, nil
+			}
+			logging.Debug(c.accountID, "常驻浏览器握手未返回会话，回退 Go 通道", "状态", res.Status)
+		} else if err != nil && ctx.Err() == nil {
+			logging.Debug(c.accountID, "常驻浏览器握手失败，回退 Go 通道", "错误", err)
+		} else if err != nil {
+			return nil, err
+		}
+	}
 	resp, err := c.channelRequest(ctx, http.MethodPost, query, "count=0", false)
 	if err != nil {
 		return nil, err
@@ -219,21 +240,45 @@ func (c *Client) openChannel(ctx context.Context, headers string) (*channel, err
 
 // send 在一个上行请求中依次发送 JSPB 编码的 messages
 func (ch *channel) send(ctx context.Context, messages ...any) error {
-	ch.mu.Lock()
-	var body strings.Builder
-	body.WriteString("count=" + strconv.Itoa(len(messages)) + "&ofs=" + strconv.Itoa(ch.ofs))
+	var tail strings.Builder
 	for index, message := range messages {
 		encoded, err := pageJSON(message)
 		if err != nil {
-			ch.mu.Unlock()
 			return fmt.Errorf("encode processSession message: %w", err)
 		}
-		body.WriteString("&req" + strconv.Itoa(index) + "___data__=" + channelEscape(encoded))
+		tail.WriteString("&req")
+		tail.WriteString(strconv.Itoa(index))
+		tail.WriteString("___data__=")
+		tail.WriteString(channelEscape(encoded))
 	}
-	query := "VER=8&gsessionid=" + channelEscape(ch.gsessionid) + "&SID=" + channelEscape(ch.sid) + "&RID=" + strconv.Itoa(ch.rid) + "&AID=" + strconv.Itoa(ch.aid) + "&zx=" + channelZX() + "&t=1"
+	ch.mu.Lock()
+	ofs := ch.ofs
+	rid := ch.rid
+	aid := ch.aid
+	gsessionid := ch.gsessionid
+	sid := ch.sid
 	ch.rid++
 	ch.ofs += len(messages)
 	ch.mu.Unlock()
+
+	var body strings.Builder
+	body.Grow(32 + tail.Len())
+	body.WriteString("count=")
+	body.WriteString(strconv.Itoa(len(messages)))
+	body.WriteString("&ofs=")
+	body.WriteString(strconv.Itoa(ofs))
+	body.WriteString(tail.String())
+	query := "VER=8&gsessionid=" + channelEscape(gsessionid) + "&SID=" + channelEscape(sid) + "&RID=" + strconv.Itoa(rid) + "&AID=" + strconv.Itoa(aid) + "&zx=" + channelZX() + "&t=1"
+	if ch.transport != nil {
+		status, err := ch.transport.Send(ctx, query, body.String())
+		if err != nil {
+			return transportProtocolError("发送生成请求", err)
+		}
+		if status != http.StatusOK {
+			return retryableProtocolError(fmt.Sprintf("发送生成请求时常驻通道返回 HTTP %d", status), nil)
+		}
+		return nil
+	}
 	resp, err := ch.client.channelRequest(ctx, http.MethodPost, query, body.String(), false)
 	if err != nil {
 		return err
@@ -276,6 +321,12 @@ func (ch *channel) terminate() {
 	query := "VER=8&gsessionid=" + channelEscape(ch.gsessionid) + "&SID=" + channelEscape(ch.sid) + "&RID=" + strconv.Itoa(ch.rid) + "&TYPE=terminate&zx=" + channelZX()
 	ch.rid++
 	ch.mu.Unlock()
+	if ch.transport != nil {
+		if err := ch.transport.Terminate(ctx, query); err != nil {
+			logging.Warn(ch.client.accountID, "关闭常驻生成会话失败", "原因", err)
+		}
+		return
+	}
 	resp, err := ch.client.channelRequest(ctx, http.MethodPost, query, "", true)
 	if err != nil {
 		logging.Warn(ch.client.accountID, "关闭生成会话失败", "原因", err)
@@ -284,28 +335,73 @@ func (ch *channel) terminate() {
 	resp.Body.Close()
 }
 
-// records 长轮询下行帧并依次交给 yield：生成载荷、错误与收尾；本轮在续接令牌帧、收尾帧或服务端关闭会话时结束
+// records 长轮询下行帧并依次交给 yield：生成载荷、错误与收尾；遇到传输闪断时对齐官方 WebChannel 机制按最后 AID 自动重连续传，避免中断后误杀会话
 func (ch *channel) records(ctx context.Context, trace *logging.Request, yield func(streamRecord) error) error {
+	resumes := 0
 	for {
 		ch.mu.Lock()
-		query := "gsessionid=" + channelEscape(ch.gsessionid) + "&VER=8&RID=rpc&SID=" + channelEscape(ch.sid) + "&AID=" + strconv.Itoa(ch.aid) + "&CI=0&TYPE=xmlhttp&zx=" + channelZX() + "&t=1"
+		aidBefore := ch.aid
+		query := "gsessionid=" + channelEscape(ch.gsessionid) + "&VER=8&RID=rpc&SID=" + channelEscape(ch.sid) + "&AID=" + strconv.Itoa(aidBefore) + "&CI=0&TYPE=xmlhttp&zx=" + channelZX() + "&t=1"
 		ch.mu.Unlock()
-		resp, err := ch.client.channelRequest(ctx, http.MethodGet, query, "", false)
-		if err != nil {
+
+		var (
+			done bool
+			err  error
+		)
+		if ch.transport != nil {
+			stream, openErr := ch.transport.Stream(ctx, query)
+			if openErr != nil {
+				err = transportProtocolError("接收回答", openErr)
+			} else {
+				if !ch.responded {
+					ch.responded = true
+					trace.UpstreamResponse(http.StatusOK)
+				}
+				done, err = ch.readFrames(ctx, tracedReader{reader: &residentStreamReader{ctx: ctx, stream: stream}, trace: trace}, trace, yield)
+				stream.Close()
+			}
+		} else {
+			resp, openErr := ch.client.channelRequest(ctx, http.MethodGet, query, "", false)
+			if openErr != nil {
+				err = openErr
+			} else if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				return responseStatusError(resp, "接收回答")
+			} else {
+				if !ch.responded {
+					ch.responded = true
+					trace.UpstreamResponse(resp.StatusCode)
+				}
+				done, err = ch.readFrames(ctx, tracedReader{reader: resp.Body, trace: trace}, trace, yield)
+				resp.Body.Close()
+			}
+		}
+		if done {
 			return err
 		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			return responseStatusError(resp, "接收回答")
+		if err == nil {
+			resumes = 0
+			continue
 		}
-		if !ch.responded {
-			ch.responded = true
-			trace.UpstreamResponse(resp.StatusCode)
+		// 仅在上下文未取消且为可恢复网络闪断时尝试按 AID 续传，已收到新帧时重置重试计数
+		ch.mu.Lock()
+		aidAfter := ch.aid
+		ch.mu.Unlock()
+		if aidAfter > aidBefore {
+			resumes = 0
 		}
-		done, err := ch.readFrames(ctx, tracedReader{reader: resp.Body, trace: trace}, trace, yield)
-		resp.Body.Close()
-		if done || err != nil {
+		if ctx.Err() != nil || !errors.Is(err, ErrTransport) || resumes >= maxChannelResumes {
 			return err
+		}
+		resumes++
+		delay := channelResumeBaseDelay << (resumes - 1)
+		trace.Stage("生成流断线重连", "次数", resumes, "AID", aidAfter, "等待", delay, "原因", err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
 }
@@ -326,6 +422,9 @@ func (ch *channel) readFrames(ctx context.Context, reader io.Reader, trace *logg
 			return false, transportProtocolError("接收回答", err)
 		}
 		for _, item := range items {
+			if len(item) < 2 {
+				continue
+			}
 			id, _ := strconv.Atoi(string(item[0]))
 			ch.mu.Lock()
 			ch.aid = max(ch.aid, id)

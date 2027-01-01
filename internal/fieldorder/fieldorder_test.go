@@ -91,6 +91,20 @@ func TestOfficialMarshalKeyOrder(t *testing.T) {
 	}
 }
 
+func TestOfficialUnknownProtocolAndNilValues(t *testing.T) {
+	input := map[string]any{"b": 1, "a": nil, "nested": map[string]any(nil)}
+	if got := Official("unknown-protocol", input); got == nil {
+		t.Fatal("expected unknown protocol to return input without panicking")
+	}
+	raw, err := json.Marshal(Official("chat", input))
+	if err != nil {
+		t.Fatalf("marshal with nil fields failed: %v", err)
+	}
+	if string(raw) != `{"a":null,"b":1,"nested":null}` {
+		t.Fatalf("unexpected marshaled JSON for nil fields: %s", raw)
+	}
+}
+
 func BenchmarkOfficialMarshal(b *testing.B) {
 	for _, s := range samplePayloads() {
 		b.Run(s.name, func(b *testing.B) {

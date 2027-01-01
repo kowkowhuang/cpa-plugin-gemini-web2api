@@ -45,20 +45,24 @@ static void store_host_api(const cliproxy_host_api* host) {
 	}
 }
 
-static int invoke_saved_host_call(const char* method, const uint8_t* req, size_t req_len, cliproxy_buffer* resp) {
-	cliproxy_host_api snap = g_host_api;
-	if (snap.call == NULL) {
-		return -1;
+static void snapshot_host_api(cliproxy_host_api* out) {
+	if (out != NULL) {
+		*out = g_host_api;
 	}
-	return snap.call(snap.host_ctx, method, req, req_len, resp);
 }
 
-static void invoke_saved_host_free(void* ptr, size_t len) {
-	cliproxy_host_api snap = g_host_api;
-	if (snap.free_buffer == NULL || ptr == NULL) {
+static int invoke_host_call(const cliproxy_host_api* snap, const char* method, const uint8_t* req, size_t req_len, cliproxy_buffer* resp) {
+	if (snap == NULL || snap->call == NULL) {
+		return -1;
+	}
+	return snap->call(snap->host_ctx, method, req, req_len, resp);
+}
+
+static void invoke_host_free(const cliproxy_host_api* snap, void* ptr, size_t len) {
+	if (snap == NULL || snap->free_buffer == NULL || ptr == NULL) {
 		return;
 	}
-	snap.free_buffer(ptr, len);
+	snap->free_buffer(ptr, len);
 }
 
 static void fill_plugin_api(cliproxy_plugin_api* out) {
@@ -219,8 +223,13 @@ func writeResponse(resp *C.cliproxy_buffer, raw []byte) {
 
 func callHostABI(method string, payload []byte) ([]byte, error) {
 	hostMu.RLock()
-	defer hostMu.RUnlock()
-	if !hostReady.Load() {
+	ready := hostReady.Load()
+	var hostSnap C.cliproxy_host_api
+	if ready {
+		C.snapshot_host_api(&hostSnap)
+	}
+	hostMu.RUnlock()
+	if !ready || hostSnap.call == nil {
 		return nil, fmt.Errorf("host API is not initialized")
 	}
 	cMethod := C.CString(method)
@@ -236,17 +245,17 @@ func callHostABI(method string, payload []byte) ([]byte, error) {
 	}
 
 	var response C.cliproxy_buffer
-	rc := C.invoke_saved_host_call(cMethod, reqPtr, reqLen, &response)
+	rc := C.invoke_host_call(&hostSnap, cMethod, reqPtr, reqLen, &response)
 	if rc != 0 {
 		if response.ptr != nil {
-			C.invoke_saved_host_free(response.ptr, response.len)
+			C.invoke_host_free(&hostSnap, response.ptr, response.len)
 		}
 		return nil, fmt.Errorf("host call %s returned code %d", method, int(rc))
 	}
 	if response.ptr == nil || response.len == 0 {
 		return json.Marshal(pluginabi.Envelope{OK: true})
 	}
-	defer C.invoke_saved_host_free(response.ptr, response.len)
+	defer C.invoke_host_free(&hostSnap, response.ptr, response.len)
 	if uint64(response.len) > math.MaxInt32 {
 		return nil, fmt.Errorf("host call %s response exceeds 2GiB ABI limit", method)
 	}

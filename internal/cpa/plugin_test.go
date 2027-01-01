@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/balancer"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/cpa"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginabi"
@@ -46,13 +49,19 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	if !strings.Contains(string(regJSON), `"Name":"gemini-web2api"`) {
 		t.Fatalf("unexpected registration metadata: %s", string(regJSON))
 	}
-	if !strings.Contains(string(regJSON), `"Version":"1.1.1"`) ||
+	if !strings.Contains(string(regJSON), `"Version":"1.3.5"`) ||
+		!strings.Contains(string(regJSON), `"client_profile"`) ||
+		!strings.Contains(string(regJSON), `"resident_worker"`) ||
+		!strings.Contains(string(regJSON), `"warm_workers"`) ||
+		!strings.Contains(string(regJSON), `"max_active_workers"`) ||
+		!strings.Contains(string(regJSON), `"warm_startup_concurrency"`) ||
+		!strings.Contains(string(regJSON), `"waa_shards"`) ||
 		!strings.Contains(string(regJSON), `"continue_session"`) ||
 		!strings.Contains(string(regJSON), `"hidden_models"`) ||
 		!strings.Contains(string(regJSON), `"login_browser"`) ||
 		!strings.Contains(string(regJSON), `"camoufox_path"`) ||
 		!strings.Contains(string(regJSON), `"chrome_path"`) {
-		t.Fatalf("expected version 1.1.1 and browser isolation config fields: %s", string(regJSON))
+		t.Fatalf("expected version 1.3.5 and resident/browser config fields: %s", string(regJSON))
 	}
 	if !strings.Contains(string(regJSON), `"executor":true`) || !strings.Contains(string(regJSON), `"auth_provider":true`) {
 		t.Fatalf("missing expected capabilities: %s", string(regJSON))
@@ -106,18 +115,17 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	if modelResp.Provider != "gemini-web2api" || len(modelResp.Models) == 0 {
 		t.Fatalf("expected non-empty models from model.static, got: %+v", modelResp)
 	}
-	hasPrefixed := false
+	hasWebPrefixed := false
 	hasUnprefixed := false
 	for _, m := range modelResp.Models {
-		if m.ID == "gemini-3.8-flash" || m.ID == "gemini-4-carbon" || m.ID == "gemini-4-argon" {
+		if strings.HasPrefix(m.ID, "web/") {
+			hasWebPrefixed = true
+		} else {
 			hasUnprefixed = true
 		}
-		if strings.HasPrefix(m.ID, "gemini-web/") {
-			hasPrefixed = true
-		}
 	}
-	if !hasUnprefixed || hasPrefixed {
-		t.Fatalf("expected unprefixed gemini models without duplicate gemini-web/* prefix in catalog")
+	if !hasWebPrefixed || hasUnprefixed {
+		t.Fatalf("expected all catalog models to have default web/ prefix, got hasWebPrefixed=%v hasUnprefixed=%v", hasWebPrefixed, hasUnprefixed)
 	}
 
 	routeReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
@@ -220,6 +228,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	statusResp := statusRes.(pluginapi.ManagementResponse)
 	if statusResp.StatusCode != http.StatusOK ||
 		!strings.Contains(string(statusResp.Body), `"routing_strategy":"round-robin"`) ||
+		!strings.Contains(string(statusResp.Body), `"client_profile":"desktop"`) ||
 		!strings.Contains(string(statusResp.Body), `"chrome_available"`) ||
 		!strings.Contains(string(statusResp.Body), `"camoufox_available"`) ||
 		!strings.Contains(string(statusResp.Body), `"isolation_level"`) {
@@ -1269,6 +1278,763 @@ func TestSecurityAndRoutingBoundaries(t *testing.T) {
 	if gotHost != "direct.example.org:8317" || !strings.EqualFold(gotScheme, "https") {
 		t.Fatalf("expected Host=direct.example.org:8317 and scheme=https, got host=%q scheme=%q", gotHost, gotScheme)
 	}
+
+	// 7. executor.count_tokens forwards request Headers and syncs Host header.
+	var countTokensHeader string
+	rt2.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		countTokensHeader = r.Header.Get("X-Custom-Trace")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"totalTokens":7}`))
+	})
+	countReq, _ := json.Marshal(pluginapi.ExecutorRequest{
+		Model:   "gemini-3.8-flash",
+		Format:  "gemini",
+		Headers: http.Header{"Host": {"tokens.example.org:8317"}, "X-Custom-Trace": {"trace-123"}},
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodExecutorCountTokens, countReq); err != nil {
+		t.Fatalf("executor.count_tokens header forwarding failed: %v", err)
+	}
+	if gotHost != "tokens.example.org:8317" || countTokensHeader != "trace-123" {
+		t.Fatalf("expected count_tokens Host=tokens.example.org:8317 and X-Custom-Trace=trace-123, got host=%q trace=%q", gotHost, countTokensHeader)
+	}
+
+	// 8. CLIPROXY_AUTH_DIR isolate host auth file writes/deletes away from real ~/.cli-proxy-api.
+	isolatedHostAuth := t.TempDir()
+	t.Setenv("CLIPROXY_AUTH_DIR", isolatedHostAuth)
+	p.SyncAllAccountsToHostDir(rt2)
+	dummyAuthPath := filepath.Join(isolatedHostAuth, "gemini-web2api-temp-user.json")
+	if err := os.WriteFile(dummyAuthPath, []byte(`{"account_id":"temp-user"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.RemoveAccountFromHostAuth("temp-user")
+	if _, err := os.Stat(dummyAuthPath); !os.IsNotExist(err) {
+		t.Fatalf("expected RemoveAccountFromHostAuth to remove %s, stat err=%v", dummyAuthPath, err)
+	}
+}
+
+func TestV114HardeningFixes(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
+	}()
+
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\nmodel_accounts: \"gemini-4-carbon:acc1|acc2,bad-entry-without-colon\"\nmodel_mapping:\n  my-custom-alias: gemini-3.8-flash\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	// 1. ParseModelAccounts keeps valid bindings even when an invalid entry is present.
+	if got := p.AppConfig().ModelAccounts["gemini-4-carbon"]; len(got) != 2 || got[0] != "acc1" || got[1] != "acc2" {
+		t.Fatalf("expected valid model_accounts entry to be preserved, got %+v", p.AppConfig().ModelAccounts)
+	}
+
+	// 2. auth.login_poll with unknown/expired state must return error instead of grabbing an existing account.
+	pollReq, _ := json.Marshal(pluginapi.AuthLoginPollRequest{State: "non-existent-state"})
+	pollRes, err := p.HandleMethod(pluginabi.MethodAuthLoginPoll, pollReq)
+	if err != nil {
+		t.Fatalf("auth.login_poll failed: %v", err)
+	}
+	if pollResp := pollRes.(pluginapi.AuthLoginPollResponse); pollResp.Status != "error" {
+		t.Fatalf("expected error status for unknown login state, got %+v", pollResp)
+	}
+
+	// 3. quota.fetch for an unknown account ID must not silently report another account's quota.
+	qReq, _ := json.Marshal(pluginapi.QuotaFetchRequest{
+		Provider:   "gemini-web2api",
+		Attributes: map[string]string{"account_id": "missing@example.com"},
+	})
+	qRes, err := p.HandleMethod(pluginabi.MethodQuotaFetch, qReq)
+	if err != nil {
+		t.Fatalf("quota.fetch failed: %v", err)
+	}
+	qResp := qRes.(pluginapi.QuotaFetchResponse)
+	if len(qResp.Groups) == 0 || len(qResp.Groups[0].Buckets) == 0 || !strings.Contains(qResp.Groups[0].Buckets[0].Description, "missing@example.com") {
+		t.Fatalf("expected unknown account quota description, got %+v", qResp)
+	}
+
+	// 4. Management status when service is stopped must not toggle serviceStopped back to false.
+	if _, err := p.HandleMethod(pluginabi.MethodPluginQuiesce, nil); err != nil {
+		t.Fatalf("plugin.quiesce failed: %v", err)
+	}
+	mgmtReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/management/gemini-web2api/status",
+	})
+	mgmtRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, mgmtReq)
+	if err != nil {
+		t.Fatalf("management status while stopped failed: %v", err)
+	}
+	if body := string(mgmtRes.(pluginapi.ManagementResponse).Body); !strings.Contains(body, `"STOPPED"`) {
+		t.Fatalf("expected STOPPED state while quiesced, got: %s", body)
+	}
+	if _, err := p.Runtime(); err == nil {
+		t.Fatal("expected Runtime() to still reject requests while stopped after management status call")
+	}
+
+	// 5. Re-register with a ready fake account to test routing with builtin providers present.
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("re-register failed: %v", err)
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+	cli, err := gemini.NewClient(gemini.AccountSource{ID: "ready@example.com"}, "", false)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	rt.Pool.Add(cli, "ready@example.com")
+
+	// Exclusive Gemini Web model should route even when aistudio2api/gemini providers are present.
+	exclReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "gemini-deep-research",
+		AvailableProviders: []string{"gemini", "aistudio2api", "vertex"},
+	})
+	exclRes, err := p.HandleMethod(pluginabi.MethodModelRoute, exclReq)
+	if err != nil {
+		t.Fatalf("model.route exclusive failed: %v", err)
+	}
+	if r := exclRes.(pluginapi.ModelRouteResponse); !r.Handled || r.TargetModel != "gemini-deep-research" {
+		t.Fatalf("expected gemini-deep-research to route to plugin even with builtin gemini present, got %+v", r)
+	}
+
+	// Custom model_mapping alias should also route even with builtin providers present.
+	aliasReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "my-custom-alias",
+		AvailableProviders: []string{"aistudio2api"},
+	})
+	aliasRes, err := p.HandleMethod(pluginabi.MethodModelRoute, aliasReq)
+	if err != nil {
+		t.Fatalf("model.route alias failed: %v", err)
+	}
+	if r := aliasRes.(pluginapi.ModelRouteResponse); !r.Handled || r.TargetModel != "my-custom-alias" {
+		t.Fatalf("expected mapped alias to route to plugin, got %+v", r)
+	}
+
+	// 6. auth.parse during startup window respects local storage-state.json Metadata.Disabled=true.
+	disabledDir := filepath.Join(rt.AuthDir, "disabled@example.com")
+	if err := os.MkdirAll(disabledDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	disabledState := `{"cookies":[{"name":"SAPISID","value":"v1","domain":".google.com","path":"/"}],"geminiWeb2api":{"id":"disabled@example.com","disabled":true}}`
+	if err := os.WriteFile(filepath.Join(disabledDir, "storage-state.json"), []byte(disabledState), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parseReq, _ := json.Marshal(pluginapi.AuthParseRequest{
+		Provider: "gemini-web2api",
+		FileName: "gemini-web2api-disabled@example.com.json",
+		RawJSON:  []byte(`{"type":"gemini-web2api","account_id":"disabled@example.com","disabled":true}`),
+	})
+	parseRes, err := p.HandleMethod(pluginabi.MethodAuthParse, parseReq)
+	if err != nil {
+		t.Fatalf("auth.parse failed: %v", err)
+	}
+	if parsed := parseRes.(pluginapi.AuthParseResponse); !parsed.Handled || !parsed.Auth.Disabled {
+		t.Fatalf("expected locally disabled account to stay disabled during startup window, got %+v", parsed)
+	}
+
+	// 7. accounts/update rejects raw redacted :xxxxx@ proxy strings instead of writing them.
+	updReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/gemini-web2api/accounts/update",
+		Body:   []byte(`{"account_id":"ready@example.com","proxy":"http://user:xxxxx@127.0.0.1:7890"}`),
+	})
+	updRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, updReq)
+	if err != nil {
+		t.Fatalf("accounts/update failed: %v", err)
+	}
+	if resp := updRes.(pluginapi.ManagementResponse); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when submitting unmatched redacted proxy xxxxx, got %d: %s", resp.StatusCode, string(resp.Body))
+	}
+
+	// 8. CPA v8 model.route uses TargetKind=provider when gemini-web2api auth is in AvailableProviders,
+	//    normalizes google/ prefix to catalog ID on the provider path, and defers host oauth.model-alias entries.
+	provUnprefixedReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "gemini-4-carbon",
+		AvailableProviders: []string{"antigravity", "gemini-web2api"},
+	})
+	provUnprefixedRes, err := p.HandleMethod(pluginabi.MethodModelRoute, provUnprefixedReq)
+	if err != nil {
+		t.Fatalf("model.route provider unprefixed failed: %v", err)
+	}
+	if r := provUnprefixedRes.(pluginapi.ModelRouteResponse); !r.Handled || r.TargetKind != pluginapi.ModelRouteTargetProvider || r.Target != cpa.ProviderID || r.TargetModel != "web/gemini-4-carbon" {
+		t.Fatalf("expected provider route for unprefixed model to target web/gemini-4-carbon, got %+v", r)
+	}
+
+	provPrefixedReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "web/gemini-4-carbon",
+		AvailableProviders: []string{"gemini-web2api"},
+	})
+	provPrefixedRes, err := p.HandleMethod(pluginabi.MethodModelRoute, provPrefixedReq)
+	if err != nil {
+		t.Fatalf("model.route provider prefixed failed: %v", err)
+	}
+	if r := provPrefixedRes.(pluginapi.ModelRouteResponse); !r.Handled || r.TargetKind != pluginapi.ModelRouteTargetProvider || r.Target != cpa.ProviderID || r.TargetModel != "web/gemini-4-carbon" {
+		t.Fatalf("expected provider route with web/ prefix, got %+v", r)
+	}
+
+	provGoogleReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "google/gemini-4-carbon",
+		AvailableProviders: []string{"gemini-web2api"},
+	})
+	provGoogleRes, err := p.HandleMethod(pluginabi.MethodModelRoute, provGoogleReq)
+	if err != nil {
+		t.Fatalf("model.route provider google/ failed: %v", err)
+	}
+	if r := provGoogleRes.(pluginapi.ModelRouteResponse); !r.Handled || r.TargetKind != pluginapi.ModelRouteTargetProvider || r.Target != cpa.ProviderID || r.TargetModel != "web/gemini-4-carbon" {
+		t.Fatalf("expected provider route to normalize google/ prefix to web/ catalog model ID, got %+v", r)
+	}
+
+	// Host oauth.model-alias matching an otherwise routable prefixed model should defer to host routing.
+	staticWithAliasReq, _ := json.Marshal(pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{
+			OAuthModelAlias: map[string][]pluginapi.ModelAlias{
+				cpa.ProviderID: {{Name: "gemini-4-carbon", Alias: "gemini-web/gemini-4-carbon"}},
+			},
+		},
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodModelStatic, staticWithAliasReq); err != nil {
+		t.Fatalf("model.static with host alias failed: %v", err)
+	}
+	hostAliasReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "gemini-web/gemini-4-carbon(high)",
+		AvailableProviders: []string{"gemini-web2api"},
+	})
+	hostAliasRes, err := p.HandleMethod(pluginabi.MethodModelRoute, hostAliasReq)
+	if err != nil {
+		t.Fatalf("model.route host alias failed: %v", err)
+	}
+	if r := hostAliasRes.(pluginapi.ModelRouteResponse); r.Handled {
+		t.Fatalf("expected host oauth.model-alias request to defer (Handled=false), got %+v", r)
+	}
+
+	// When aistudio2api is also present, unprefixed gemini-4-* models must NOT be hijacked by gemini-web2api,
+	// whereas explicit web/* prefixed requests still route to gemini-web2api.
+	sharedNeonReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "gemini-4-carbon",
+		AvailableProviders: []string{"aistudio2api", "gemini-web2api"},
+	})
+	sharedNeonRes, err := p.HandleMethod(pluginabi.MethodModelRoute, sharedNeonReq)
+	if err != nil {
+		t.Fatalf("model.route shared gemini-4-carbon failed: %v", err)
+	}
+	if r := sharedNeonRes.(pluginapi.ModelRouteResponse); r.Handled {
+		t.Fatalf("expected unprefixed gemini-4-carbon to defer to aistudio2api when both providers are available, got %+v", r)
+	}
+
+	prefixedWithAISReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "web/gemini-4-carbon",
+		AvailableProviders: []string{"aistudio2api", "gemini-web2api"},
+	})
+	prefixedWithAISRes, err := p.HandleMethod(pluginabi.MethodModelRoute, prefixedWithAISReq)
+	if err != nil {
+		t.Fatalf("model.route web/gemini-4-carbon with aistudio2api failed: %v", err)
+	}
+	if r := prefixedWithAISRes.(pluginapi.ModelRouteResponse); !r.Handled || r.TargetKind != pluginapi.ModelRouteTargetProvider || r.Target != cpa.ProviderID || r.TargetModel != "web/gemini-4-carbon" {
+		t.Fatalf("expected web/gemini-4-carbon to route to gemini-web2api even when aistudio2api is present, got %+v", r)
+	}
+
+	exclusiveDRReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "gemini-deep-research",
+		AvailableProviders: []string{"aistudio2api", "gemini-web2api"},
+	})
+	exclusiveDRRes, err := p.HandleMethod(pluginabi.MethodModelRoute, exclusiveDRReq)
+	if err != nil {
+		t.Fatalf("model.route exclusive gemini-deep-research failed: %v", err)
+	}
+	if r := exclusiveDRRes.(pluginapi.ModelRouteResponse); !r.Handled || r.Target != cpa.ProviderID || r.TargetModel != "web/gemini-deep-research" {
+		t.Fatalf("expected exclusive gemini-deep-research to route to gemini-web2api, got %+v", r)
+	}
+}
+
+func TestParseResidentWorkerConfig(t *testing.T) {
+	// 1. Default config enables lightweight in-process SpiderMonkey WAA with full warmup.
+	pcfg, cfg, _, err := cpa.ParsePluginConfig(nil)
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(nil) failed: %v", err)
+	}
+	if pcfg.ResidentWorker != "waa" || cfg.ResidentWorker != "waa" || cfg.ResidentBrowser {
+		t.Fatalf("expected default resident_worker=waa, got pcfg=%q cfg=%q legacy=%v", pcfg.ResidentWorker, cfg.ResidentWorker, cfg.ResidentBrowser)
+	}
+	if cfg.WarmWorkers != -1 || cfg.MaxActiveWorkers != 0 || cfg.WarmStartupConcurrency != 2 || cfg.WAAShards != 0 {
+		t.Fatalf("unexpected default resident tuning: warm=%d maxActive=%d conc=%d shards=%d",
+			cfg.WarmWorkers, cfg.MaxActiveWorkers, cfg.WarmStartupConcurrency, cfg.WAAShards)
+	}
+
+	// 2. Legacy resident_browser: true maps cleanly to resident_worker: browser when resident_worker is unset.
+	_, legacyCfg, _, err := cpa.ParsePluginConfig([]byte("resident_browser: true\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(legacy) failed: %v", err)
+	}
+	if legacyCfg.ResidentWorker != "browser" || !legacyCfg.ResidentBrowser {
+		t.Fatalf("expected legacy resident_browser=true -> resident_worker=browser, got %q (legacy=%v)", legacyCfg.ResidentWorker, legacyCfg.ResidentBrowser)
+	}
+
+	// 3. Explicit resident_worker + tuning parameters override defaults and legacy flags.
+	customYAML := []byte("resident_worker: waa\nwarm_workers: 3\nmax_active_workers: 5\nwarm_startup_concurrency: 4\nwaa_shards: 3\n")
+	_, customCfg, _, err := cpa.ParsePluginConfig(customYAML)
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(custom) failed: %v", err)
+	}
+	if customCfg.ResidentWorker != "waa" || customCfg.WarmWorkers != 3 || customCfg.MaxActiveWorkers != 5 || customCfg.WarmStartupConcurrency != 4 || customCfg.WAAShards != 3 {
+		t.Fatalf("unexpected custom resident config: %+v", customCfg)
+	}
+
+	// 4. Explicit resident_worker: off disables resident pool even if legacy resident_browser: true is left in YAML.
+	_, offCfg, _, err := cpa.ParsePluginConfig([]byte("resident_worker: off\nresident_browser: true\nwarm_workers: 0\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(off) failed: %v", err)
+	}
+	if offCfg.ResidentWorker != "off" || offCfg.ResidentBrowser || offCfg.WarmWorkers != 0 {
+		t.Fatalf("expected resident_worker=off warm=0, got mode=%q legacy=%v warm=%d", offCfg.ResidentWorker, offCfg.ResidentBrowser, offCfg.WarmWorkers)
+	}
+}
+
+func TestSchedulerPickHostDispatchedSessionAffinityAndExclusions(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
+	}()
+
+	cfgYAML := []byte(
+		"data_dir: " + filepath.ToSlash(tmpDir) + "\n" +
+			"auto_start: false\n" +
+			"guest_enabled: false\n" +
+			"resident_worker: off\n" +
+			"routing_strategy: round-robin\n" +
+			"model_accounts: gemini-4-neon:acc1@example.com|acc2@example.com\n",
+	)
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime failed: %v", err)
+	}
+	for _, id := range []string{"acc1@example.com", "acc2@example.com", "acc3@example.com"} {
+		cl, cErr := gemini.NewClient(gemini.AccountSource{ID: id, Concurrency: 2}, "", false)
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		rt.Pool.Register(id, balancer.AccountInfo{Source: "cookie"}, false)
+		rt.Pool.SetClient(id, cl)
+		rt.Pool.MarkReady(id)
+	}
+	// Mark acc2 auth_required so it must be excluded from host selection.
+	rt.Pool.MarkFailed("acc2@example.com", gemini.ErrSignedOut)
+
+	candidates := []pluginapi.SchedulerAuthCandidate{
+		{ID: "auth-acc1", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc1@example.com"}},
+		{ID: "auth-acc2", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc2@example.com"}},
+		{ID: "auth-acc3", Provider: "gemini-web2api", Status: "active", Attributes: map[string]string{"provider": "gemini-web2api", "account_id": "acc3@example.com"}},
+	}
+
+	// 1. Host-dispatched (with selection_id): defers to host SessionAffinitySelector (Handled=false)
+	//    while excluding auth_required acc2 and model_accounts-disallowed acc3.
+	hostReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
+		Provider:   "gemini-web2api",
+		Providers:  []string{"gemini-web2api"},
+		Model:      "gemini-4-neon",
+		Candidates: candidates,
+		Options: pluginapi.SchedulerOptions{
+			Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-host-1"},
+		},
+	})
+	res, err := p.HandleMethod(pluginabi.MethodSchedulerPick, hostReq)
+	if err != nil {
+		t.Fatalf("host-dispatched scheduler.pick failed: %v", err)
+	}
+	resp := res.(pluginapi.SchedulerPickResponse)
+	if resp.Handled || resp.Reject {
+		t.Fatalf("expected Handled=false deferring to host SessionAffinitySelector, got %+v", resp)
+	}
+	excluded := strings.Join(resp.ExcludeCandidates, ",")
+	if !strings.Contains(excluded, "auth-acc2") || !strings.Contains(excluded, "auth-acc3") || strings.Contains(excluded, "auth-acc1") {
+		t.Fatalf("expected auth-acc2 (auth_required) and auth-acc3 (model_accounts) excluded while keeping auth-acc1, got %v", resp.ExcludeCandidates)
+	}
+
+	// 2. When the last eligible account cools down, single-provider host-dispatched rejects with HTTP 429 + Retry-After,
+	//    while multi-provider host-dispatched returns Handled=false excluding all gemini-web2api candidates.
+	rt.Pool.ReportFailure("acc1@example.com", "gemini-4-neon", &gemini.ProtocolError{HTTPStatus: 429, Message: "quota", Retryable: true})
+
+	resCool, err := p.HandleMethod(pluginabi.MethodSchedulerPick, hostReq)
+	if err != nil {
+		t.Fatalf("cooldown scheduler.pick failed: %v", err)
+	}
+	coolResp := resCool.(pluginapi.SchedulerPickResponse)
+	if !coolResp.Handled || !coolResp.Reject || coolResp.RejectCode != "rate_limit_exceeded" || coolResp.RejectHTTPStatus != 429 || coolResp.RejectRetryAfterSeconds <= 0 {
+		t.Fatalf("expected 429 rate_limit_exceeded rejection when all eligible accounts cool down, got %+v", coolResp)
+	}
+
+	multiReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
+		Provider:   "gemini-web2api",
+		Providers:  []string{"gemini-web2api", "antigravity"},
+		Model:      "gemini-4-neon",
+		Candidates: candidates,
+		Options: pluginapi.SchedulerOptions{
+			Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-host-2"},
+		},
+	})
+	resMulti, err := p.HandleMethod(pluginabi.MethodSchedulerPick, multiReq)
+	if err != nil {
+		t.Fatalf("multi-provider cooldown scheduler.pick failed: %v", err)
+	}
+	multiResp := resMulti.(pluginapi.SchedulerPickResponse)
+	if multiResp.Handled || multiResp.Reject || len(multiResp.ExcludeCandidates) != 3 {
+		t.Fatalf("expected multi-provider cooldown to defer with all 3 gemini candidates excluded, got %+v", multiResp)
+	}
+
+	// 3. Non-host-dispatched (direct/legacy) honors session_id affinity across consecutive calls under round-robin.
+	rt.Pool.ReportSuccess("acc1@example.com", "gemini-4-neon")
+	rt.Pool.MarkReady("acc2@example.com")
+	pickWithSession := func(sid string) string {
+		t.Helper()
+		raw, _ := json.Marshal(pluginapi.SchedulerPickRequest{
+			Provider:   "gemini-web2api",
+			Model:      "gemini-4-neon",
+			Candidates: candidates[:2],
+			Options: pluginapi.SchedulerOptions{
+				Headers: map[string][]string{"Session_id": {sid}},
+			},
+		})
+		r, rErr := p.HandleMethod(pluginabi.MethodSchedulerPick, raw)
+		if rErr != nil {
+			t.Fatalf("scheduler.pick(%s) failed: %v", sid, rErr)
+		}
+		sr := r.(pluginapi.SchedulerPickResponse)
+		if !sr.Handled || sr.Reject || sr.AuthID == "" {
+			t.Fatalf("unexpected direct scheduler.pick(%s) response: %+v", sid, sr)
+		}
+		return sr.AuthID
+	}
+	first := pickWithSession("codex-sess-A")
+	for i := 0; i < 3; i++ {
+		if got := pickWithSession("codex-sess-A"); got != first {
+			t.Fatalf("expected session codex-sess-A pinned to %s on turn %d, got %s", first, i+2, got)
+		}
+	}
+	other := pickWithSession("codex-sess-B")
+	if other == first {
+		t.Fatalf("expected distinct session codex-sess-B to round-robin to other account, still got %s", other)
+	}
+}
+
+func TestManagementRegisterAndDispatchV8AndLegacyV0(t *testing.T) {
+	t.Setenv("GEMINI_WEB2API_NO_AUTO_BROWSER", "1")
+	tmpDir := t.TempDir()
+	p := cpa.NewPlugin(func(method string, payload []byte) ([]byte, error) {
+		return json.Marshal(pluginabi.Envelope{OK: true, Result: json.RawMessage(`{}`)})
+	})
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
+	}()
+
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	// 1. Register under CPA v8 BasePath and ResourceBasePath (PascalCase Go struct wire format)
+	v8RegRaw, _ := json.Marshal(pluginapi.ManagementRegistrationRequest{
+		BasePath:         "/v8/management",
+		ResourceBasePath: "/v8/resource/plugins/gemini-web2api",
+	})
+	v8RegRes, err := p.HandleMethod(pluginabi.MethodManagementRegister, v8RegRaw)
+	if err != nil {
+		t.Fatalf("management.register v8 failed: %v", err)
+	}
+	v8RegJSON, _ := json.Marshal(v8RegRes)
+	if !strings.Contains(string(v8RegJSON), `"/v8/management/gemini-web2api/status"`) ||
+		!strings.Contains(string(v8RegJSON), `"/v8/management/gemini-web2api/logs"`) ||
+		strings.Contains(string(v8RegJSON), `"/v0/management/gemini-web2api/`) {
+		t.Fatalf("expected all registered management routes under /v8/management/gemini-web2api/*, got: %s", string(v8RegJSON))
+	}
+
+	// auth.login_start must follow host-supplied ResourceBasePath
+	loginStartRaw, _ := json.Marshal(pluginapi.AuthLoginStartRequest{
+		Provider: "gemini-web2api",
+		BaseURL:  "http://127.0.0.1:8317/v8/management",
+	})
+	loginStartRes, err := p.HandleMethod(pluginabi.MethodAuthLoginStart, loginStartRaw)
+	if err != nil {
+		t.Fatalf("auth.login_start failed: %v", err)
+	}
+	loginResp := loginStartRes.(pluginapi.AuthLoginStartResponse)
+	wantLoginURL := "http://127.0.0.1:8317/v8/resource/plugins/gemini-web2api/accounts"
+	if loginResp.URL != wantLoginURL {
+		t.Fatalf("expected login URL %q, got %q", wantLoginURL, loginResp.URL)
+	}
+
+	// 2. Register when BasePath already includes plugin suffix (snake_case wire format)
+	v8ScopedRaw := []byte(`{"base_path":"/v8/management/plugin-routes/gemini-web2api","resource_base_path":"/v8/resource/plugins/gemini-web2api"}`)
+	v8ScopedRes, err := p.HandleMethod(pluginabi.MethodManagementRegister, v8ScopedRaw)
+	if err != nil {
+		t.Fatalf("management.register scoped v8 failed: %v", err)
+	}
+	v8ScopedJSON, _ := json.Marshal(v8ScopedRes)
+	if !strings.Contains(string(v8ScopedJSON), `"/v8/management/plugin-routes/gemini-web2api/status"`) ||
+		strings.Contains(string(v8ScopedJSON), `gemini-web2api/gemini-web2api/status`) {
+		t.Fatalf("expected non-duplicated plugin-routes paths, got: %s", string(v8ScopedJSON))
+	}
+
+	// 3. Static WebUI HTML served on both v0 and v8 resource paths and contains v8 client logic
+	for _, uiPath := range []string{
+		"/v0/resource/plugins/gemini-web2api/accounts",
+		"/v8/resource/plugins/gemini-web2api/accounts",
+		"/accounts",
+	} {
+		reqRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+			Method: http.MethodGet,
+			Path:   uiPath,
+		})
+		res, err := p.HandleMethod(pluginabi.MethodManagementHandle, reqRaw)
+		if err != nil {
+			t.Fatalf("management.handle UI (%s) failed: %v", uiPath, err)
+		}
+		resp := res.(pluginapi.ManagementResponse)
+		body := string(resp.Body)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Headers.Get("Content-Type"), "text/html") {
+			t.Fatalf("expected 200 text/html for %s, got status=%d ct=%q", uiPath, resp.StatusCode, resp.Headers.Get("Content-Type"))
+		}
+		for _, marker := range []string{
+			"MGMT_V8_BASE = '/v8/management'",
+			"MGMT_V8_PLUGIN_ROUTES_BASE = MGMT_V8_BASE + '/plugin-routes'",
+			"MGMT_V8_BASE + '/plugins'",
+			"X-CPA-Plugin-Generation",
+			"X-CPA-Plugin-SHA256",
+			"isPluginGenerationMismatch",
+		} {
+			if !strings.Contains(body, marker) {
+				t.Fatalf("WebUI served at %s missing v8 marker %q", uiPath, marker)
+			}
+		}
+		if strings.Contains(body, "'/v0/management/'") || strings.Contains(body, "'/v8/management/'") || strings.Contains(body, "'/v8/management/plugin-routes/'") {
+			t.Fatalf("WebUI served at %s must not embed trailing-slash management path literals that oh-my-cpa rebasePluginReferences corrupts", uiPath)
+		}
+		if strings.Contains(body, "apiCall('/v0/management/gemini-web2api/") {
+			t.Fatalf("WebUI served at %s still contains hardcoded /v0/management/gemini-web2api/ apiCall", uiPath)
+		}
+	}
+
+	// 4. Management API dispatch across v8 plugin-routes, v8 base, legacy v0, and relative subpaths
+	for _, statusPath := range []string{
+		"/v0/management/gemini-web2api/status",
+		"/v8/management/gemini-web2api/status",
+		"/v8/management/plugin-routes/gemini-web2api/gemini-web2api/status",
+		"/v8/management/plugin-routes/gemini-web2api/status",
+		"/gemini-web2api/status",
+		"/status",
+	} {
+		reqRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+			Method: http.MethodGet,
+			Path:   statusPath,
+		})
+		res, err := p.HandleMethod(pluginabi.MethodManagementHandle, reqRaw)
+		if err != nil {
+			t.Fatalf("management.handle status (%s) failed: %v", statusPath, err)
+		}
+		resp := res.(pluginapi.ManagementResponse)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(resp.Body), `"client_profile":"desktop"`) {
+			t.Fatalf("unexpected status response for %s: status=%d body=%s", statusPath, resp.StatusCode, string(resp.Body))
+		}
+	}
+
+	// GET /accounts under management prefixes must return JSON accounts list (not HTML)
+	for _, accPath := range []string{
+		"/v8/management/plugin-routes/gemini-web2api/gemini-web2api/accounts",
+		"/v8/management/plugin-routes/gemini-web2api/accounts",
+		"/v8/management/gemini-web2api/accounts",
+		"/v0/management/gemini-web2api/accounts",
+	} {
+		reqRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+			Method: http.MethodGet,
+			Path:   accPath,
+		})
+		res, err := p.HandleMethod(pluginabi.MethodManagementHandle, reqRaw)
+		if err != nil {
+			t.Fatalf("management.handle accounts (%s) failed: %v", accPath, err)
+		}
+		resp := res.(pluginapi.ManagementResponse)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Headers.Get("Content-Type"), "application/json") || !strings.Contains(string(resp.Body), `"accounts"`) {
+			t.Fatalf("expected 200 JSON accounts for %s, got status=%d ct=%q body=%s", accPath, resp.StatusCode, resp.Headers.Get("Content-Type"), string(resp.Body))
+		}
+	}
+
+	// POST /accounts under v8 plugin-routes must hit JSON import handler, not static HTML
+	postAccRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v8/management/plugin-routes/gemini-web2api/accounts",
+		Body:   []byte(`{}`),
+	})
+	postAccRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, postAccRaw)
+	if err != nil {
+		t.Fatalf("POST accounts failed: %v", err)
+	}
+	postAccResp := postAccRes.(pluginapi.ManagementResponse)
+	if postAccResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(postAccResp.Body), "cookies or storage_state is required") {
+		t.Fatalf("expected 400 JSON error for empty POST accounts, got status=%d body=%s", postAccResp.StatusCode, string(postAccResp.Body))
+	}
+
+	// Unknown / cross-plugin routes must return 404
+	otherRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v8/management/plugin-routes/other-plugin/status",
+	})
+	otherRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, otherRaw)
+	if err != nil {
+		t.Fatalf("other-plugin route failed: %v", err)
+	}
+	if otherRes.(pluginapi.ManagementResponse).StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-plugin path, got %+v", otherRes)
+	}
+}
+
+func TestWebUIResilientToOhMyCPARebasing(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
+	}()
+
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nauto_start: false\nguest_enabled: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	reqRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/resource/plugins/gemini-web2api/accounts",
+	})
+	resRaw, err := p.HandleMethod(pluginabi.MethodManagementHandle, reqRaw)
+	if err != nil {
+		t.Fatalf("management.handle UI failed: %v", err)
+	}
+	htmlBody := string(resRaw.(pluginapi.ManagementResponse).Body)
+
+	// Exact regex used by oh-my-cpa internal/api/management_plugin_host.go rebasePluginReferences.
+	pluginHostRef := regexp.MustCompile(`(^|[^A-Za-z0-9_.:/\\-])(/(?:v0/resource/plugins|v[08]/management)/)`)
+	if loc := pluginHostRef.FindStringSubmatchIndex(htmlBody); loc != nil {
+		t.Fatalf("WebUI HTML contains literal matched by oh-my-cpa rebasePluginReferences: %q", htmlBody[loc[0]:loc[1]])
+	}
+
+	rebasedHTML := pluginHostRef.ReplaceAllString(htmlBody, "${1}/api/v1/plugin-host${2}")
+	scriptStart := strings.Index(rebasedHTML, "<script>")
+	scriptEnd := strings.LastIndex(rebasedHTML, "</script>")
+	if scriptStart < 0 || scriptEnd <= scriptStart {
+		t.Fatalf("failed to locate inline <script> in WebUI HTML")
+	}
+	inlineJS := rebasedHTML[scriptStart+len("<script>") : scriptEnd]
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	harness := `
+const vm = require('vm');
+const calls = [];
+const elements = new Map();
+function getEl(id) {
+  if (!elements.has(id)) {
+    elements.set(id, { id, value: id === 'mgmtKey' ? 'test-mgmt-key' : '', textContent: '', innerHTML: '', className: '', style: {}, dataset: {}, focus() {}, setAttribute() {}, getAttribute() { return ''; } });
+  }
+  return elements.get(id);
+}
+const ctx = {
+  console, setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  URL, URLSearchParams, Map, Set, Date, Array, Object, String, Number, Boolean, Error, RegExp, JSON, Promise, Math,
+  navigator: { language: 'zh-CN' },
+  location: { origin: 'http://127.0.0.1:8080', pathname: '/api/v1/plugin-host/v0/resource/plugins/gemini-web2api/accounts', search: '', hash: '', href: 'http://127.0.0.1:8080/api/v1/plugin-host/v0/resource/plugins/gemini-web2api/accounts', reload() {} },
+  history: { replaceState() {}, pushState() {} },
+  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  document: {
+    hidden: false,
+    documentElement: { lang: 'zh-CN' },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  },
+  fetch: async (url, opts) => {
+    const rawUrl = String(url);
+    const rebasedUrl = /^\/v[08]\/management\//.test(rawUrl) ? '/api/v1/plugin-host' + rawUrl : rawUrl;
+    calls.push({ url: rawUrl, rebasedUrl, method: (opts && opts.method) || 'GET', headers: (opts && opts.headers) || {} });
+    if (rebasedUrl === '/api/v1/plugin-host/v8/management/plugins') {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          plugins: [{
+            id: 'gemini-web2api',
+            enabled: true,
+            fused: false,
+            runtime_generation: 7,
+            artifact_sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            management_routes: [
+              { method: 'GET', path: '/v0/management/gemini-web2api/status' },
+              { method: 'GET', path: '/v8/management/gemini-web2api/logs' },
+              { method: 'POST', path: '/v8/management/plugin-routes/gemini-web2api/gemini-web2api/accounts/refresh' }
+            ]
+          }]
+        })
+      };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ status: { state: 'RUNNING', running: true }, accounts: [], cooldowns: [], logs: [] }) };
+  }
+};
+ctx.window = ctx;
+ctx.self = ctx;
+ctx.globalThis = ctx;
+vm.createContext(ctx);
+vm.runInContext(process.env.WEBUI_JS, ctx);
+(async () => {
+  await ctx.apiCall('status');
+  await ctx.apiCall('logs');
+  await ctx.apiCall('accounts/refresh', 'POST', { account_id: 'a' });
+  await ctx.apiCall('/api/v1/plugin-host/v0/management/gemini-web2api/status');
+  const expected = {
+    status: '/v8/management/plugin-routes/gemini-web2api/gemini-web2api/status',
+    logs: '/v8/management/plugin-routes/gemini-web2api/gemini-web2api/logs',
+    refresh: '/v8/management/plugin-routes/gemini-web2api/gemini-web2api/accounts/refresh'
+  };
+  for (const [label, want] of Object.entries(expected)) {
+    const matched = calls.find(c => c.url === want && c.rebasedUrl === '/api/v1/plugin-host' + want);
+    if (!matched) {
+      throw new Error('missing expected ' + label + ' URL ' + want + ', got: ' + JSON.stringify(calls));
+    }
+    if (matched.headers['X-CPA-Plugin-Generation'] !== '7') {
+      throw new Error('missing generation header on ' + label + ': ' + JSON.stringify(matched.headers));
+    }
+  }
+  const bad = calls.find(c => c.url.includes('/v0/management/') || c.url.includes('/plugin-routes/gemini-web2api/v0/'));
+  if (bad) {
+    throw new Error('corrupted route URL requested: ' + bad.url);
+  }
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Env = append(os.Environ(), "WEBUI_JS="+inlineJS)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("rebased WebUI JS execution failed: %v\n%s", err, string(out))
+	}
 }
 
 func TestBuiltDynamicLibraryExists(t *testing.T) {
@@ -1302,6 +2068,46 @@ func TestStreamToolTextEarlyConfig(t *testing.T) {
 		_, cfg, _, err := cpa.ParsePluginConfig([]byte(tc.raw))
 		if err != nil || cfg.StreamToolTextEarly != tc.want {
 			t.Errorf("ParsePluginConfig(%q) = %v, %v; want %v", tc.raw, cfg.StreamToolTextEarly, err, tc.want)
+		}
+	}
+}
+
+func TestPublishUnprefixedModels(t *testing.T) {
+	p := cpa.NewPlugin(func(method string, payload []byte) ([]byte, error) {
+		return json.Marshal(pluginabi.Envelope{OK: true, Result: json.RawMessage(`{}`)})
+	})
+	defer p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
+	dir := filepath.ToSlash(t.TempDir())
+	for _, enabled := range []bool{true, false} {
+		cfg := fmt.Sprintf("data_dir: %s\nauto_start: false\nguest_enabled: false\nsync_auth_files: false\nmodel_prefix: gemini-web/\nroute_unprefixed_models: false\npublish_unprefixed_models: %t\n", dir, enabled)
+		req, _ := json.Marshal(map[string]any{"config_yaml": []byte(cfg), "schema_version": pluginabi.SchemaVersion})
+		if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, req); err != nil {
+			t.Fatal(err)
+		}
+		result, err := p.HandleMethod(pluginabi.MethodModelStatic, []byte(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		models := result.(pluginapi.ModelResponse).Models
+		if len(models) == 0 {
+			t.Fatal("empty model catalog")
+		}
+		for _, model := range models {
+			if strings.HasPrefix(model.ID, "gemini-web/") == enabled {
+				t.Fatalf("publish_unprefixed_models=%v: unexpected ID %q", enabled, model.ID)
+			}
+		}
+		route, _ := json.Marshal(pluginapi.ModelRouteRequest{RequestedModel: "gemini-web/gemini-helium", AvailableProviders: []string{"gemini-web2api"}})
+		value, err := p.HandleMethod(pluginabi.MethodModelRoute, route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "gemini-web/gemini-helium"
+		if enabled {
+			want = "gemini-helium"
+		}
+		if got := value.(pluginapi.ModelRouteResponse); !got.Handled || got.TargetModel != want {
+			t.Fatalf("route = %+v, want %q", got, want)
 		}
 	}
 }

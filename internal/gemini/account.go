@@ -28,6 +28,8 @@ type AccountSource struct {
 	AuthUser int
 	// Chrome 是账号绑定的 Chrome 主版本，0 为版本池中最新的版本
 	Chrome int
+	// ClientProfile 是客户端请求身份配置（"web" 或 "desktop"），为空时按 "web" 处理
+	ClientProfile string
 	// Save 在客户端保存锁内按序串行调用，每次传入取锁后的最新 Cookie 快照
 	Save    func([]Cookie) error
 	Refresh func(context.Context) ([]Cookie, error)

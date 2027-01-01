@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -40,6 +39,7 @@ type FrameDecoder struct {
 	// lost 是续接失效时上游新分配的会话
 	lost        ConversationSnapshot
 	metadata    EventMetadataData
+	protocolErr *ProtocolError
 	sawComplete bool
 	sawError    bool
 	sawEnd      bool
@@ -82,6 +82,7 @@ func NewFrameDecoder() *FrameDecoder {
 // begin 为新一轮回答重置解码状态
 func (d *FrameDecoder) begin(state *ConversationState) {
 	d.reset()
+	d.protocolErr = nil
 	d.lastSession = state.Snapshot()
 	d.continuedCID = d.lastSession.CID
 }
@@ -131,6 +132,9 @@ func (d *FrameDecoder) Decode(records func(yield func(streamRecord) error) error
 	}
 	if err != nil {
 		return err
+	}
+	if protocolErr == nil && d.protocolErr != nil {
+		protocolErr = d.protocolErr
 	}
 	if protocolErr != nil {
 		return protocolErr
@@ -287,6 +291,7 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 		}
 		if cardErr := parseCustomMCPConfirmCard(candidate); cardErr != nil {
 			d.sawError = true
+			d.protocolErr = cardErr
 			return emit(Event{Kind: EventError, Err: cardErr, FinishReason: FinishError})
 		}
 		rcid, _ := stringAt(candidate, 0)
@@ -298,7 +303,7 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 			}
 		}
 
-		thought, _ := stringAt(candidate, 37, 0, 0)
+		thought := extractCandidateThought(candidate)
 		thought = normalizeSnapshot(thought)
 		if event, changed := diffSnapshot(EventThought, candidateIndex, d.thoughts[candidateIndex], thought); changed {
 			d.thoughts[candidateIndex] = thought
@@ -332,6 +337,40 @@ func (d *FrameDecoder) decodePayload(payload []any, state *ConversationState, em
 		candidateIndex++
 	}
 	return nil
+}
+
+// extractCandidateThought 提取候选回答中的思考快照：优先读取旧版 candidate[37][0][0]（_.jXd 第 1 字段），为空时回退拼接新版结构化思考步骤 candidate[37][1]（_.jXd 第 2 字段 p5d 列表）
+func extractCandidateThought(candidate []any) string {
+	if thought, _ := stringAt(candidate, 37, 0, 0); thought != "" {
+		return thought
+	}
+	steps, ok := arrayAt(candidate, 37, 1)
+	if !ok || len(steps) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, rawStep := range steps {
+		step, ok := rawStep.([]any)
+		if !ok {
+			continue
+		}
+		header, _ := stringAt(step, 5)
+		body, _ := stringAt(step, 0, 0)
+		if body == "" {
+			body, _ = stringAt(step, 4, 0)
+		}
+		header = strings.TrimSpace(header)
+		body = strings.TrimSpace(body)
+		switch {
+		case header != "" && body != "" && !strings.HasPrefix(body, header):
+			parts = append(parts, header+"\n"+body)
+		case body != "":
+			parts = append(parts, body)
+		case header != "":
+			parts = append(parts, header)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func (d *FrameDecoder) decodeImageProgress(payload []any, emit func(Event) error) error {
@@ -548,9 +587,13 @@ func visibleContent(candidate []any, raw string) (string, []codeSnapshot, []Cita
 	prepared := stripOfficialMarkers(markCitations(restoreAutolinks(expandDocuments(candidate, stripChameleon(raw))), tables))
 	text, codes := parseStructuredContent(prepared)
 	text = trimTranscriptEnd(text)
-	for index, code := range codes {
-		prefix, _ := takeCitations(string([]rune(text)[:code.Offset]), tables)
-		codes[index].Offset = utf8.RuneCountInString(prefix)
+	if len(codes) > 0 {
+		runes := []rune(text)
+		for index, code := range codes {
+			offset := min(max(code.Offset, 0), len(runes))
+			prefix, _ := takeCitations(string(runes[:offset]), tables)
+			codes[index].Offset = utf8.RuneCountInString(prefix)
+		}
 	}
 	text, citations := takeCitations(text, tables)
 	return text, codes, citations
@@ -574,7 +617,7 @@ func (d *FrameDecoder) decodeCitations(candidate []any, candidateIndex int, emit
 		citation.ID = len(next) + 1
 		next = append(next, citation)
 	}
-	if reflect.DeepEqual(next, d.citations[candidateIndex]) {
+	if slices.Equal(next, d.citations[candidateIndex]) {
 		return nil
 	}
 	d.citations[candidateIndex] = append([]Citation(nil), next...)
@@ -1563,6 +1606,12 @@ func closesFence(line string, fence string) bool {
 
 // InFencedCode 判断字节位置是否在 Markdown 围栏代码块内，未闭合的围栏延伸到正文末尾
 func InFencedCode(text string, position int) bool {
+	if position < 0 {
+		return false
+	}
+	if position > len(text) {
+		position = len(text)
+	}
 	fence := ""
 	for start := 0; start <= position; {
 		end := strings.IndexByte(text[start:], '\n')

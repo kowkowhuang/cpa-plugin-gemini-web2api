@@ -24,9 +24,10 @@ type conversationRegistry struct {
 	// temporary 为不写入网页历史的账号以普通会话发送的会话，键为 CID，不再被续接后从网页历史删除
 	temporary map[string]temporaryChat
 	// active 记录正在处理中的 CID 引用计数，定时清理跳过进行中的会话
-	active  map[string]int
-	pruning atomic.Bool
-	mu      sync.Mutex
+	active     map[string]int
+	bindCancel context.CancelFunc
+	pruning    atomic.Bool
+	mu         sync.Mutex
 }
 
 // temporaryChat 是待删除的网页会话所属账号、模型信息与最近一次生成结束的时间
@@ -277,9 +278,10 @@ func restorePendingChats(store *requestdb.Store) {
 	}
 	conversations.mu.Lock()
 	defer conversations.mu.Unlock()
+	now := time.Now()
 	for _, chat := range chats {
 		if _, exists := conversations.temporary[chat.CID]; !exists {
-			conversations.temporary[chat.CID] = temporaryChat{accountID: chat.Account, mode: chat.Mode, variant: chat.Variant, level: gemini.ThinkingLevel(chat.Level)}
+			conversations.temporary[chat.CID] = temporaryChat{accountID: chat.Account, mode: chat.Mode, variant: chat.Variant, level: gemini.ThinkingLevel(chat.Level), touched: now}
 		}
 	}
 	if len(chats) > 0 {
@@ -359,10 +361,17 @@ func configureSessionStore(pool *balancer.AccountPool, store *requestdb.Store) {
 			accountID: session.Account, contextTokens: session.ContextTokens, expiresAt: session.ExpiresAt,
 		}
 	}
+	var bindCtx context.Context
+	if len(sessions) > 0 {
+		if conversations.bindCancel != nil {
+			conversations.bindCancel()
+		}
+		bindCtx, conversations.bindCancel = context.WithCancel(context.Background())
+	}
 	conversations.mu.Unlock()
 	if len(sessions) > 0 {
 		logging.Info(logging.SourceService, "恢复会话", "数量", len(sessions))
-		go bindRestoredSessions(pool, sessions)
+		go bindRestoredSessions(bindCtx, pool, sessions)
 	}
 }
 
@@ -373,14 +382,20 @@ func DetachStorage(store *requestdb.Store) {
 	}
 	sharedStore.CompareAndSwap(store, nil)
 	conversations.mu.Lock()
+	var cancel context.CancelFunc
 	if conversations.store == store {
 		conversations.store = nil
+		cancel = conversations.bindCancel
+		conversations.bindCancel = nil
 	}
 	conversations.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
-// bindRestoredSessions 在所属账号的客户端创建后把恢复的会话绑定回该账号，会话到期后不再等待
-func bindRestoredSessions(pool *balancer.AccountPool, sessions []requestdb.StoredSession) {
+// bindRestoredSessions 在所属账号的客户端创建后把恢复的会话绑定回该账号，会话到期或运行时关闭后不再等待
+func bindRestoredSessions(ctx context.Context, pool *balancer.AccountPool, sessions []requestdb.StoredSession) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for len(sessions) > 0 {
@@ -397,7 +412,11 @@ func bindRestoredSessions(pool *balancer.AccountPool, sessions []requestdb.Store
 		}
 		sessions = pending
 		if len(sessions) > 0 {
-			<-ticker.C
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 	}
 }

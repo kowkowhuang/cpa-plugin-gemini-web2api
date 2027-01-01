@@ -320,10 +320,11 @@ func (store *Store) enqueue(item write) {
 	}
 }
 
-// run 把 commitWindow 内到达的记录合并为单个事务，查询前按 flush 请求提前提交，并每隔 pruneInterval 清理过期数据
+// run 把 commitWindow 内到达的记录合并为单个事务，查询前按 flush 请求提前提交，启动稍作延迟后每隔 pruneInterval 分批清理过期数据
 func (store *Store) run() {
 	defer close(store.done)
-	store.prune()
+	initialPrune := time.NewTimer(15 * time.Second)
+	defer initialPrune.Stop()
 	prune := time.NewTicker(pruneInterval)
 	defer prune.Stop()
 	window := time.NewTimer(commitWindow)
@@ -355,35 +356,53 @@ func (store *Store) run() {
 			}
 		case <-window.C:
 			commit()
+		case <-initialPrune.C:
+			commit()
+			store.prune()
 		case <-prune.C:
+			commit()
 			store.prune()
 		}
 	}
 }
 
-// flush 等待此前排队的内容全部提交，查询据此读到已结束的请求
+// flush 等待此前排队的内容全部提交，查询据此读到已结束的请求；队列拥塞时不长期持有 RLock 阻塞 Close
 func (store *Store) flush() {
-	store.mu.RLock()
-	if store.closed {
-		store.mu.RUnlock()
-		return
-	}
 	flushed := make(chan struct{})
-	timer := time.NewTimer(3 * time.Second)
-	defer timer.Stop()
-	select {
-	case store.writes <- write{flushed: flushed}:
-		store.mu.RUnlock()
-	case <-store.done:
-		store.mu.RUnlock()
-		return
-	case <-timer.C:
-		store.mu.RUnlock()
-		return
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		store.mu.RLock()
+		if store.closed {
+			store.mu.RUnlock()
+			return
+		}
+		select {
+		case store.writes <- write{flushed: flushed}:
+			store.mu.RUnlock()
+			goto waitFlush
+		default:
+			store.mu.RUnlock()
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		select {
+		case <-store.done:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
+waitFlush:
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		remaining = time.Second
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
 	select {
 	case <-flushed:
 	case <-store.done:
+	case <-timer.C:
 	}
 }
 
@@ -645,22 +664,57 @@ func (store *Store) rebuildRollups(tables []string) (err error) {
 	return tx.Commit()
 }
 
-// prune 删除超过保留期的数据并交还空闲页：请求记录与汇总从截止时间所在本地日的起点开始保留，使各层数据覆盖同一范围；Responses、视频任务与文件按各自的保留期删除
+const pruneBatchSize = 5000
+
+func deleteOldBatched(db *sql.DB, table string, column string, cutoff int64) error {
+	query := `DELETE FROM ` + table + ` WHERE rowid IN (SELECT rowid FROM ` + table + ` WHERE ` + column + ` < ? LIMIT ?)`
+	for {
+		res, err := db.Exec(query, cutoff, pruneBatchSize)
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected < pruneBatchSize {
+			return nil
+		}
+	}
+}
+
+// deleteOldRollupBatched 按复合主键分批删除 WITHOUT ROWID 汇总表（hours/days）中的过期行，避免引用不存在的 rowid 列
+func deleteOldRollupBatched(db *sql.DB, table string, cutoff int64) error {
+	query := `DELETE FROM ` + table + ` WHERE (start, model, account, protocol, api_key, state, status) IN (SELECT start, model, account, protocol, api_key, state, status FROM ` + table + ` WHERE start < ? LIMIT ?)`
+	for {
+		res, err := db.Exec(query, cutoff, pruneBatchSize)
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected < pruneBatchSize {
+			return nil
+		}
+	}
+}
+
+// prune 分批删除超过保留期的数据并交还空闲页：请求记录与汇总从截止时间所在本地日的起点开始保留，使各层数据覆盖同一范围；Responses、视频任务与文件按各自的保留期删除
 func (store *Store) prune() {
+	if err := store.pruneErr(); err != nil {
+		logging.Error(logging.SourceService, "请求账本清理失败", "错误", err)
+	}
+}
+
+func (store *Store) pruneErr() error {
 	now := time.Now()
 	day, _ := localDay(now.Add(-usageRetention).UnixMilli())
 	hour := floorDiv(day, hourMS) * hourMS
-	_, requestsErr := store.db.Exec(`DELETE FROM requests WHERE time < ?`, hour)
-	_, hoursErr := store.db.Exec(`DELETE FROM hours WHERE start < ?`, hour)
-	_, daysErr := store.db.Exec(`DELETE FROM days WHERE start < ?`, day)
-	_, logsErr := store.db.Exec(`DELETE FROM logs WHERE time < ?`, hour)
-	_, responsesErr := store.db.Exec(`DELETE FROM stored_responses WHERE created_at < ?`, now.Add(-responseRetention).UnixMilli())
-	_, videosErr := store.db.Exec(`DELETE FROM videos WHERE created_at < ?`, now.Add(-GeneratedRetention).UnixMilli())
+	requestsErr := deleteOldBatched(store.db, "requests", "time", hour)
+	hoursErr := deleteOldRollupBatched(store.db, "hours", hour)
+	daysErr := deleteOldRollupBatched(store.db, "days", day)
+	logsErr := deleteOldBatched(store.db, "logs", "time", hour)
+	responsesErr := deleteOldBatched(store.db, "stored_responses", "created_at", now.Add(-responseRetention).UnixMilli())
+	videosErr := deleteOldBatched(store.db, "videos", "created_at", now.Add(-GeneratedRetention).UnixMilli())
 	store.purgeFiles(context.Background())
 	reclaimErr := reclaim(context.Background(), store.db)
-	if err := errors.Join(requestsErr, hoursErr, daysErr, logsErr, responsesErr, videosErr, reclaimErr); err != nil {
-		logging.Error(logging.SourceService, "请求账本清理失败", "错误", err)
-	}
+	return errors.Join(requestsErr, hoursErr, daysErr, logsErr, responsesErr, videosErr, reclaimErr)
 }
 
 // alignDays 在本地日汇总的起点与当前服务器时区不一致时，从小时汇总与原始记录重建全部本地日汇总

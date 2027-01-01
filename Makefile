@@ -12,6 +12,7 @@ endif
 OUT_DIR := dist/plugins/$(GOOS)/$(GOARCH)
 OUT_FILE := $(OUT_DIR)/gemini-web2api$(EXT)
 CPA_PLUGIN_DIR ?= $(HOME)/.cli-proxy-api/plugins/$(GOOS)/$(GOARCH)
+SPIDERMONKEY_DIR ?= $(CURDIR)/spidermonkey
 
 .PHONY: all build test install clean
 
@@ -20,11 +21,19 @@ all: build
 build:
 	mkdir -p $(OUT_DIR)
 	CGO_ENABLED=1 \
+	CGO_CPPFLAGS="-I$(SPIDERMONKEY_DIR)/include $(CGO_CPPFLAGS)" \
+	CGO_LDFLAGS="-L$(SPIDERMONKEY_DIR)/lib $(CGO_LDFLAGS)" \
 	go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o $(OUT_FILE) ./cmd/gemini-web2api-plugin
 
 test:
 	CGO_ENABLED=1 \
-	go vet ./... && go test -v ./...
+	CGO_CPPFLAGS="-I$(SPIDERMONKEY_DIR)/include $(CGO_CPPFLAGS)" \
+	CGO_LDFLAGS="-L$(SPIDERMONKEY_DIR)/lib $(CGO_LDFLAGS)" \
+	go vet ./... && \
+	CGO_ENABLED=1 \
+	CGO_CPPFLAGS="-I$(SPIDERMONKEY_DIR)/include $(CGO_CPPFLAGS)" \
+	CGO_LDFLAGS="-L$(SPIDERMONKEY_DIR)/lib $(CGO_LDFLAGS)" \
+	go test -v ./...
 
 install: build
 	mkdir -p "$(CPA_PLUGIN_DIR)"

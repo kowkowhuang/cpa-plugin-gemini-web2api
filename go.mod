@@ -13,11 +13,13 @@ require (
 	github.com/hajimehoshi/go-mp3 v0.3.4
 	github.com/klauspost/compress v1.21.0
 	github.com/mewkiz/flac v1.0.14
+	github.com/nationallibraryofnorway/whatwg-url v0.9.2
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/thesyncim/gopus v0.2.11
 	github.com/tidwall/gjson v1.20.0
 	github.com/tidwall/sjson v1.2.5
 	github.com/tphakala/go-aac v0.8.0
+	golang.org/x/image v0.49.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0

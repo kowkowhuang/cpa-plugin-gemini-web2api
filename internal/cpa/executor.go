@@ -90,6 +90,14 @@ func (p *Plugin) prepareExecutionContext(
 	return reqCtx, rt, nil
 }
 
+func isResponsesCompactAlt(alt string) bool {
+	trimmed := strings.TrimSpace(alt)
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	trimmed = strings.TrimPrefix(trimmed, "v1/")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	return strings.EqualFold(trimmed, "responses/compact")
+}
+
 func (p *Plugin) buildInternalHTTPRequest(
 	ctx context.Context,
 	req pluginapi.ExecutorRequest,
@@ -111,9 +119,13 @@ func (p *Plugin) buildInternalHTTPRequest(
 		}
 	}
 
+	compactAlt := isResponsesCompactAlt(req.Alt)
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
 		format = strings.ToLower(strings.TrimSpace(req.SourceFormat))
+	}
+	if format == "" && compactAlt {
+		format = "openai-response"
 	}
 
 	targetPath := "/v1/chat/completions"
@@ -121,7 +133,7 @@ func (p *Plugin) buildInternalHTTPRequest(
 	for k, v := range req.Query {
 		targetQuery[k] = append([]string(nil), v...)
 	}
-	if alt := strings.TrimSpace(req.Alt); alt != "" && targetQuery.Get("alt") == "" {
+	if alt := strings.TrimSpace(req.Alt); alt != "" && !compactAlt && targetQuery.Get("alt") == "" {
 		targetQuery.Set("alt", alt)
 	}
 
@@ -162,15 +174,31 @@ func (p *Plugin) buildInternalHTTPRequest(
 		}
 
 	case "openai-response", "openai_response", "responses", "openai-responses", "openai_responses":
-		targetPath = "/v1/responses"
-		if len(body) > 0 {
-			if cleanModel != "" {
-				if updated, err := sjson.SetBytes(body, "model", cleanModel); err == nil {
-					body = updated
+		if compactAlt {
+			targetPath = "/v1/responses/compact"
+			if len(body) > 0 {
+				if cleanModel != "" {
+					if updated, err := sjson.SetBytes(body, "model", cleanModel); err == nil {
+						body = updated
+					}
+				}
+				if gjson.GetBytes(body, "stream").Exists() {
+					if updated, err := sjson.DeleteBytes(body, "stream"); err == nil {
+						body = updated
+					}
 				}
 			}
-			if updated, err := sjson.SetBytes(body, "stream", stream); err == nil {
-				body = updated
+		} else {
+			targetPath = "/v1/responses"
+			if len(body) > 0 {
+				if cleanModel != "" {
+					if updated, err := sjson.SetBytes(body, "model", cleanModel); err == nil {
+						body = updated
+					}
+				}
+				if updated, err := sjson.SetBytes(body, "stream", stream); err == nil {
+					body = updated
+				}
 			}
 		}
 
@@ -244,6 +272,9 @@ func (p *Plugin) handleExecutorExecute(raw []byte) (any, error) {
 		return nil, fmt.Errorf("decode executor.execute request: %w", err)
 	}
 
+	p.inflightWG.Add(1)
+	defer p.inflightWG.Done()
+
 	execCtx, cancelExec := context.WithCancel(p.baseContext())
 	defer cancelExec()
 	reqCtx, rt, err := p.prepareExecutionContext(execCtx, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
@@ -310,7 +341,9 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 
 	sw := newLiveStreamResponseWriter(p, baseCtx, streamCtx, req.StreamID, cancelStream)
 	defer close(sw.rpcReturned)
+	p.inflightWG.Add(1)
 	go func() {
+		defer p.inflightWG.Done()
 		var panicErr *pluginabi.Error
 		defer func() {
 			if r := recover(); r != nil {
@@ -537,7 +570,18 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 		return nil, err
 	}
 	httpReq.RemoteAddr = "127.0.0.1:0"
-	httpReq.Header.Set("Content-Type", "application/json")
+	for k, vals := range req.Headers {
+		for _, v := range vals {
+			httpReq.Header.Add(k, v)
+		}
+	}
+	if strings.TrimSpace(httpReq.Header.Get("Content-Type")) == "" {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	if host := strings.TrimSpace(httpReq.Header.Get("Host")); host != "" {
+		httpReq.Host = host
+	}
+	httpReq.Header.Del("Origin")
 
 	rec := httptest.NewRecorder()
 	rt.Handler.ServeHTTP(rec, httpReq)

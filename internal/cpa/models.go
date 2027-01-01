@@ -5,11 +5,32 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
+
 	"github.com/Mag1cFall/Gemini-Web2API/internal/adapter"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/app"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/config"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/pluginapi"
 )
+
+type modelCatalogCache struct {
+	rt          *app.PluginRuntime
+	poolVer     uint64
+	prefix      string
+	models      []pluginapi.ModelInfo
+	knownIDs    map[string]struct{}
+	knownCanon  map[string]struct{}
+	expiresAt   time.Time
+}
+
+const modelCatalogCacheTTL = 5 * time.Second
+
+func (p *Plugin) invalidateCatalogCache() {
+	p.catalogCacheMu.Lock()
+	p.catalogCache = nil
+	p.catalogCacheMu.Unlock()
+}
 
 type rpcAuthModelRequest struct {
 	pluginapi.AuthModelRequest
@@ -31,6 +52,7 @@ func (p *Plugin) handleModelStatic(raw []byte) (any, error) {
 	var req pluginapi.StaticModelRequest
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &req)
+		p.setHostModelAliases(req.Host.OAuthModelAlias)
 	}
 	models := p.collectCatalogModelsForAccount("")
 	return pluginapi.ModelResponse{
@@ -43,6 +65,9 @@ func (p *Plugin) handleModelForAuth(raw []byte) (any, error) {
 	var req rpcAuthModelRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
+	}
+	if len(req.Host.OAuthModelAlias) > 0 {
+		p.setHostModelAliases(req.Host.OAuthModelAlias)
 	}
 
 	if !isGeminiWebProvider(req.AuthProvider) {
@@ -83,6 +108,67 @@ func (p *Plugin) handleModelForAuth(raw []byte) (any, error) {
 	}, nil
 }
 
+func matchedGeminiWebProvider(providers []string) string {
+	for _, prov := range providers {
+		trimmed := strings.TrimSpace(prov)
+		if isGeminiWebProvider(trimmed) {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func (p *Plugin) setHostModelAliases(hostAliases map[string][]pluginapi.ModelAlias) {
+	p.hostAliasesMu.Lock()
+	if len(hostAliases) == 0 {
+		p.hostAliases = nil
+		p.hostAliasesMu.Unlock()
+		return
+	}
+	cloned := make(map[string][]pluginapi.ModelAlias, len(hostAliases))
+	for k, v := range hostAliases {
+		cloned[strings.ToLower(strings.TrimSpace(k))] = append([]pluginapi.ModelAlias(nil), v...)
+	}
+	p.hostAliases = cloned
+	p.hostAliasesMu.Unlock()
+}
+
+func stripOptionalThinkingSuffix(model string) string {
+	model = strings.TrimSpace(model)
+	if idx := strings.LastIndex(model, "("); idx > 0 && strings.HasSuffix(model, ")") {
+		return strings.TrimSpace(model[:idx])
+	}
+	return model
+}
+
+func (p *Plugin) hasHostModelAlias(requestedModel string) bool {
+	requestedModel = strings.TrimSpace(requestedModel)
+	if requestedModel == "" {
+		return false
+	}
+	baseRequested := stripOptionalThinkingSuffix(requestedModel)
+	p.hostAliasesMu.RLock()
+	defer p.hostAliasesMu.RUnlock()
+	for _, key := range []string{ProviderID, "gemini-web", "geminiweb2api", "geminiweb"} {
+		for _, entry := range p.hostAliases[key] {
+			alias := strings.TrimSpace(entry.Alias)
+			if alias != "" && (strings.EqualFold(alias, requestedModel) || strings.EqualFold(alias, baseRequested)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Plugin) hasExactCatalogModel(modelID string) bool {
+	key := strings.ToLower(strings.TrimSpace(modelID))
+	if key == "" {
+		return false
+	}
+	_, ok := p.cachedPoolCatalog().knownIDs[key]
+	return ok
+}
+
 func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 	var req rpcModelRouteRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -93,23 +179,39 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 		return pluginapi.ModelRouteResponse{Handled: false}, nil
 	}
 
-	prefix := strings.TrimSpace(p.Config().ModelPrefix)
-	if prefix == "" {
-		prefix = "gemini-web/"
+	// CPA v8 rejects TargetKind=self/executor for plugins that also register an
+	// AuthProvider (logging "model router returned unavailable executor plugin").
+	// When the host AuthManager already has gemini-web2api credentials registered,
+	// route via TargetKind=provider so CPA honors TargetModel and dispatches
+	// cleanly through AuthManager + SessionAffinitySelector without warnings.
+	targetKind := pluginapi.ModelRouteTargetSelf
+	target := PluginID
+	if prov := matchedGeminiWebProvider(req.AvailableProviders); prov != "" {
+		if p.hasHostModelAlias(model) {
+			return pluginapi.ModelRouteResponse{Handled: false}, nil
+		}
+		targetKind = pluginapi.ModelRouteTargetProvider
+		target = prov
 	}
 
+	prefix := p.effectiveModelPrefix()
+
 	lowerModel := strings.ToLower(model)
-	for _, pfx := range []string{strings.ToLower(prefix), "gemini-web/", "gemini-web2api/"} {
+	for _, pfx := range []string{strings.ToLower(p.Config().ModelPrefix), "web/", "gemini-web/", "gemini-web2api/"} {
 		if pfx != "" && strings.HasPrefix(lowerModel, pfx) {
 			clean := strings.TrimSpace(model[len(pfx):])
 			if clean == "" {
 				continue
 			}
+			targetModel := clean
+			if targetKind == pluginapi.ModelRouteTargetProvider && prefix != "" {
+				targetModel = prefix + clean
+			}
 			return pluginapi.ModelRouteResponse{
 				Handled:     true,
-				TargetKind:  pluginapi.ModelRouteTargetSelf,
-				Target:      PluginID,
-				TargetModel: clean,
+				TargetKind:  targetKind,
+				Target:      target,
+				TargetModel: targetModel,
 				Reason:      "routed prefixed Gemini Web model to gemini-web2api",
 			}, nil
 		}
@@ -124,12 +226,22 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 				break
 			}
 		}
-		if !hasBuiltinGemini {
+		clean := gemini.NormalizeModelID(StripModelPrefix(model, prefix))
+		if !hasBuiltinGemini || isExplicitMappedAlias(clean) || isGeminiWebExclusiveModel(clean) {
+			targetModel := model
+			if targetKind == pluginapi.ModelRouteTargetProvider && clean != "" {
+				prefixedClean := applyModelPrefix(clean, prefix)
+				if p.hasExactCatalogModel(prefixedClean) {
+					targetModel = prefixedClean
+				} else if !strings.EqualFold(clean, model) && !p.hasExactCatalogModel(model) && p.hasExactCatalogModel(clean) {
+					targetModel = clean
+				}
+			}
 			return pluginapi.ModelRouteResponse{
 				Handled:     true,
-				TargetKind:  pluginapi.ModelRouteTargetSelf,
-				Target:      PluginID,
-				TargetModel: model,
+				TargetKind:  targetKind,
+				Target:      target,
+				TargetModel: targetModel,
 				Reason:      "routed Gemini Web model to gemini-web2api",
 			}, nil
 		}
@@ -149,26 +261,122 @@ func (p *Plugin) hasReadyAccount() bool {
 	return rt.Pool.Status().Ready()
 }
 
+func isExplicitMappedAlias(normalizedModel string) bool {
+	if normalizedModel == "" {
+		return false
+	}
+	mapped := config.MapModel(normalizedModel)
+	return mapped != "" && !strings.EqualFold(mapped, normalizedModel)
+}
+
+func isGeminiWebExclusiveModel(normalizedModel string) bool {
+	lower := strings.ToLower(strings.TrimSpace(normalizedModel))
+	if lower == "" {
+		return false
+	}
+	return strings.HasPrefix(lower, "gemini-deep-research") ||
+		strings.HasPrefix(lower, "deep-research") ||
+		strings.HasPrefix(lower, "nano-banana") ||
+		strings.HasPrefix(lower, "gemini-gif") ||
+		strings.HasPrefix(lower, "gemini-video-gif") ||
+		strings.HasPrefix(lower, "gemini-canvas") ||
+		strings.HasPrefix(lower, "gemini-guided-learning") ||
+		strings.HasSuffix(lower, "-task") ||
+		strings.HasSuffix(lower, "-local")
+}
+
+func (p *Plugin) cachedPoolCatalog() *modelCatalogCache {
+	rt, err := p.Runtime()
+	var poolVer uint64
+	if err == nil && rt != nil && rt.Pool != nil {
+		poolVer = rt.Pool.CatalogVersion()
+	}
+	prefix := p.effectiveModelPrefix()
+	now := time.Now()
+
+	p.catalogCacheMu.RLock()
+	cached := p.catalogCache
+	p.catalogCacheMu.RUnlock()
+	if cached != nil && cached.rt == rt && cached.poolVer == poolVer && cached.prefix == prefix && now.Before(cached.expiresAt) {
+		return cached
+	}
+
+	models := p.buildCatalogModelsForAccount("")
+	knownIDs := make(map[string]struct{}, len(models))
+	knownCanon := make(map[string]struct{}, len(models))
+	for _, m := range models {
+		rawID := strings.ToLower(strings.TrimSpace(m.ID))
+		if rawID != "" {
+			knownIDs[rawID] = struct{}{}
+		}
+		id := strings.ToLower(gemini.NormalizeModelID(StripModelPrefix(m.ID, prefix)))
+		if id == "" {
+			continue
+		}
+		knownIDs[id] = struct{}{}
+		knownCanon[strings.ToLower(gemini.CanonicalModelID(id))] = struct{}{}
+	}
+	next := &modelCatalogCache{
+		rt:         rt,
+		poolVer:    poolVer,
+		prefix:     prefix,
+		models:     models,
+		knownIDs:   knownIDs,
+		knownCanon: knownCanon,
+		expiresAt:  now.Add(modelCatalogCacheTTL),
+	}
+	p.catalogCacheMu.Lock()
+	p.catalogCache = next
+	p.catalogCacheMu.Unlock()
+	return next
+}
+
 func (p *Plugin) isKnownModel(modelID string) bool {
 	clean := StripModelPrefix(modelID, p.Config().ModelPrefix)
-	clean = gemini.NormalizeModelID(clean)
+	clean = strings.ToLower(gemini.NormalizeModelID(clean))
 	if clean == "" {
 		return false
 	}
-	mapped := gemini.CanonicalModelID(config.MapModel(clean))
-	for _, m := range p.collectCatalogModelsForAccount("") {
-		id := gemini.NormalizeModelID(m.ID)
-		if strings.EqualFold(id, clean) || strings.EqualFold(id, mapped) || gemini.CanonicalModelID(id) == mapped {
-			return true
-		}
+	mapped := strings.ToLower(gemini.CanonicalModelID(config.MapModel(clean)))
+	cached := p.cachedPoolCatalog()
+	if _, ok := cached.knownIDs[clean]; ok {
+		return true
 	}
-	return false
+	if _, ok := cached.knownIDs[mapped]; ok {
+		return true
+	}
+	_, ok := cached.knownCanon[mapped]
+	return ok
+}
+
+func (p *Plugin) effectiveModelPrefix() string {
+	cfg := p.Config()
+	if boolOrDefault(cfg.PublishUnprefixedModels, false) {
+		return ""
+	}
+	prefix := strings.TrimSpace(cfg.ModelPrefix)
+	if prefix == "" {
+		return DefaultModelPrefix
+	}
+	return prefix
+}
+
+func applyModelPrefix(id string, prefix string) string {
+	trimmed := strings.TrimSpace(id)
+	prefix = strings.TrimSpace(prefix)
+	if trimmed == "" || prefix == "" {
+		return trimmed
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(prefix)) {
+		return trimmed
+	}
+	return prefix + trimmed
 }
 
 func StripModelPrefix(model string, configuredPrefix string) string {
 	trimmed := strings.TrimSpace(model)
 	lower := strings.ToLower(trimmed)
-	for _, pfx := range []string{strings.ToLower(strings.TrimSpace(configuredPrefix)), "gemini-web/", "gemini-web2api/"} {
+	for _, pfx := range []string{strings.ToLower(strings.TrimSpace(configuredPrefix)), "web/", "gemini-web/", "gemini-web2api/"} {
 		if pfx != "" && strings.HasPrefix(lower, pfx) {
 			return strings.TrimSpace(trimmed[len(pfx):])
 		}
@@ -177,6 +385,13 @@ func StripModelPrefix(model string, configuredPrefix string) string {
 }
 
 func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.ModelInfo {
+	if strings.TrimSpace(accountID) == "" {
+		return slices.Clone(p.cachedPoolCatalog().models)
+	}
+	return p.buildCatalogModelsForAccount(accountID)
+}
+
+func (p *Plugin) buildCatalogModelsForAccount(accountID string) []pluginapi.ModelInfo {
 	var rawModels []adapter.CatalogModel
 	if rt, err := p.Runtime(); err == nil {
 		if accountID != "" && accountID != gemini.GuestID {
@@ -281,11 +496,12 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 		out = append(out, info)
 	}
 
+	prefix := p.effectiveModelPrefix()
 	for _, cm := range rawModels {
 		if cm.Hidden || config.IsModelHidden(cm.ID, cm.PredefinedGem) {
 			continue
 		}
-		info := convertCatalogModel(cm)
+		info := convertCatalogModel(cm, prefix)
 		if info.ID != "" {
 			addModel(info)
 		}
@@ -293,11 +509,12 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 	return out
 }
 
-func convertCatalogModel(cm adapter.CatalogModel) pluginapi.ModelInfo {
+func convertCatalogModel(cm adapter.CatalogModel, prefix string) pluginapi.ModelInfo {
 	id := strings.TrimPrefix(strings.TrimSpace(cm.ID), "models/")
 	if id == "" {
 		return pluginapi.ModelInfo{}
 	}
+	prefixedID := applyModelPrefix(id, prefix)
 	displayName := strings.TrimSpace(cm.DisplayName)
 	if displayName == "" {
 		displayName = id
@@ -339,12 +556,12 @@ func convertCatalogModel(cm adapter.CatalogModel) pluginapi.ModelInfo {
 	}
 
 	return pluginapi.ModelInfo{
-		ID:                         id,
+		ID:                         prefixedID,
 		Object:                     "model",
 		OwnedBy:                    ProviderID,
 		Type:                       ProviderID,
 		DisplayName:                displayName,
-		Name:                       "models/" + id,
+		Name:                       "models/" + prefixedID,
 		Description:                cm.Description,
 		InputTokenLimit:            int64(inLimit),
 		OutputTokenLimit:           int64(outLimit),

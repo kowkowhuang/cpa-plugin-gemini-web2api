@@ -19,6 +19,9 @@ import (
 // geminiCacheTTL 是未指定 ttl 与 expireTime 时显式缓存的存活时间，与 Gemini API 默认的 1 小时一致
 const geminiCacheTTL = time.Hour
 
+// maxGeminiCaches 是显式缓存最大条目数，超出时优先驱逐最早过期的条目
+const maxGeminiCaches = 256
+
 // geminiCache 是一个显式缓存：缓存的系统指令、内容与工具，以及资源元数据
 type geminiCache struct {
 	name        string
@@ -206,6 +209,19 @@ func GeminiCacheCreateHandler(pool *balancer.AccountPool) gin.HandlerFunc {
 		}
 		geminiCaches.Lock()
 		maps.DeleteFunc(geminiCaches.items, func(_ string, item *geminiCache) bool { return !now.Before(item.expires) })
+		for len(geminiCaches.items) >= maxGeminiCaches {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, item := range geminiCaches.items {
+				if oldestKey == "" || item.expires.Before(oldestExp) {
+					oldestKey, oldestExp = k, item.expires
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(geminiCaches.items, oldestKey)
+		}
 		geminiCaches.items[cache.name] = cache
 		object := cache.object()
 		geminiCaches.Unlock()

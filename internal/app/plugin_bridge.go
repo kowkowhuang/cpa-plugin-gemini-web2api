@@ -27,7 +27,7 @@ const dataDir = "data"
 
 // Version returns the plugin runtime version.
 func Version() string {
-	return "1.1.1"
+	return "1.3.5"
 }
 
 func authDir(paths []string) string {
@@ -147,13 +147,22 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config, runtimeDataDir str
 	adapter.SetContinueSession(cfg.ContinueSession)
 	adapter.SetTaskThinking(cfg.TaskThinking)
 	manager := accounts.New(runtimeCtx, pool, accounts.Settings{
-		InitTimeout:   cfg.InitTimeout,
-		RetryInterval: cfg.AccountCooldown,
-		Proxy:         cfg.ProxyURL,
-		SaveHistory:   cfg.SaveHistory,
-		AuthDir:       authDirectory,
-		Concurrency:   cfg.PerAccountConcurrency,
-		GuestEnabled:  guestEnabled,
+		InitTimeout:            cfg.InitTimeout,
+		RetryInterval:          cfg.AccountCooldown,
+		Proxy:                  cfg.ProxyURL,
+		SaveHistory:            cfg.SaveHistory,
+		AuthDir:                authDirectory,
+		DataDir:                runtimeDataDir,
+		Concurrency:            cfg.PerAccountConcurrency,
+		ClientProfile:          cfg.ClientProfile,
+		ResidentWorker:         cfg.ResidentWorker,
+		WarmWorkers:            cfg.WarmWorkers,
+		MaxActiveWorkers:       cfg.MaxActiveWorkers,
+		WarmStartupConcurrency: cfg.WarmStartupConcurrency,
+		WAAShards:              cfg.WAAShards,
+		ResidentBrowser:        cfg.ResidentBrowser,
+		ChromePath:             cfg.ChromePath,
+		GuestEnabled:           guestEnabled,
 	})
 
 	stopping := make(chan struct{})
@@ -242,13 +251,22 @@ func (rt *PluginRuntime) ApplyConfig(next config.Config, guestEnabled bool) {
 	adapter.SetContinueSession(next.ContinueSession)
 	adapter.SetTaskThinking(next.TaskThinking)
 	rt.Accounts.SetSettings(accounts.Settings{
-		InitTimeout:   next.InitTimeout,
-		RetryInterval: next.AccountCooldown,
-		Proxy:         next.ProxyURL,
-		SaveHistory:   next.SaveHistory,
-		AuthDir:       rt.AuthDir,
-		Concurrency:   next.PerAccountConcurrency,
-		GuestEnabled:  guestEnabled,
+		InitTimeout:            next.InitTimeout,
+		RetryInterval:          next.AccountCooldown,
+		Proxy:                  next.ProxyURL,
+		SaveHistory:            next.SaveHistory,
+		AuthDir:                rt.AuthDir,
+		DataDir:                rt.DataDir,
+		Concurrency:            next.PerAccountConcurrency,
+		ClientProfile:          next.ClientProfile,
+		ResidentWorker:         next.ResidentWorker,
+		WarmWorkers:            next.WarmWorkers,
+		MaxActiveWorkers:       next.MaxActiveWorkers,
+		WarmStartupConcurrency: next.WarmStartupConcurrency,
+		WAAShards:              next.WAAShards,
+		ResidentBrowser:        next.ResidentBrowser,
+		ChromePath:             next.ChromePath,
+		GuestEnabled:           guestEnabled,
 	})
 	if !guestEnabled {
 		rt.Accounts.StopGuest()

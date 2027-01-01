@@ -373,7 +373,12 @@ func interactionInputSteps(raw json.RawMessage) ([]json.RawMessage, error) {
 // interactionChain 返回 previous_interaction_id 链上各交互依次的输入步骤与输出步骤
 func interactionChain(ctx context.Context, store *requestdb.Store, id string) ([]json.RawMessage, error) {
 	var records [][]json.RawMessage
+	seen := make(map[string]struct{})
 	for id != "" {
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("previous_interaction_id cycle detected at %q", id)
+		}
+		seen[id] = struct{}{}
 		stored, err := store.Response(ctx, id)
 		if err != nil || !strings.HasPrefix(stored.ID, interactionIDPrefix) {
 			return nil, fmt.Errorf("previous_interaction_id %q was not found", id)

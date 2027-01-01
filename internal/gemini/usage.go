@@ -64,6 +64,13 @@ func parseAccountTier(payload []any) AccountTier {
 
 // buildAccountModelHeader 构造生成会话的模型扩展头 protobuf，企业非 Ultra 账号将企业层级写入第 12 槽，其余将账号层级写入第 11 槽
 func buildAccountModelHeader(features []int, model Model, language string, chatMode any, tier int, enterpriseTier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []byte {
+	return buildAccountModelHeaderWithSource(requestSourceBardWeb, features, model, language, chatMode, tier, enterpriseTier, thinkingLevel, clientID, buildLabel, timing)
+}
+
+func buildAccountModelHeaderWithSource(requestSource int, features []int, model Model, language string, chatMode any, tier int, enterpriseTier int, thinkingLevel ThinkingLevel, clientID string, buildLabel string, timing []any) []byte {
+	if requestSource <= 0 {
+		requestSource = requestSourceBardWeb
+	}
 	var tierSlot, enterpriseSlot, levelSlot any
 	if enterpriseTier != 0 && tier != 3 && tier != 6 {
 		enterpriseSlot = enterpriseTier
@@ -73,11 +80,11 @@ func buildAccountModelHeader(features []int, model Model, language string, chatM
 	if thinkingLevel != 0 {
 		levelSlot = int(thinkingLevel)
 	}
-	return encodeJSPB(withVariantAndTimezone([]any{
-		1, nil, nil, nil, model.Hash, nil, language, chatMode,
+	return encodeJSPB(withVariantsAndTimezone([]any{
+		requestSource, nil, nil, nil, model.Hash, nil, language, chatMode,
 		features, nil, nil, tierSlot, enterpriseSlot, nil, model.Mode, levelSlot, clientID,
 		[]string{buildLabel}, nil, timing,
-	}, model.Variant))
+	}, model.Variant, model.routingVariant(thinkingLevel)))
 }
 
 // Tier 返回当前账号的套餐名称，优先取用量接口，其次取模型目录 otAQ7b 推导出的层级；访客会话为空

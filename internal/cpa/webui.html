@@ -662,7 +662,10 @@
 </div>
 
 <script>
+const PLUGIN_ID = 'gemini-web2api';
 let lastRejectedKey = null;
+let pluginV8Context = null;
+let pluginV8ContextPromise = null;
 let latestAccounts = [];
 let latestCooldowns = [];
 let latestBrowserStatus = null;
@@ -739,6 +742,8 @@ function getKey() {
 
 function saveKeyAndReload() {
   const k = document.getElementById('mgmtKey').value.trim();
+  pluginV8Context = null;
+  pluginV8ContextPromise = null;
   if (k) {
     localStorage.setItem('cpa_gemini_web2api_key', k);
     if (lastRejectedKey === k) lastRejectedKey = null;
@@ -765,40 +770,233 @@ function showToast(msg, isErr) {
   toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4800);
 }
 
-async function apiCall(path, method = 'GET', body = null) {
-  const headers = { 'Content-Type': 'application/json' };
-  const isMgmtRoute = path.startsWith('/v0/management/');
-  const key = getKey();
-  if (isMgmtRoute) {
-    if (!key) {
-      const input = document.getElementById('mgmtKey');
-      if (input) {
-        input.focus();
-        input.style.borderColor = 'var(--warning)';
-      }
-      throw new Error('请先在右上角填入 CPA 管理密钥并点击「保存密钥」');
+const MGMT_V0_BASE = '/v0/management';
+const MGMT_V8_BASE = '/v8/management';
+const MGMT_V8_PLUGIN_ROUTES_BASE = MGMT_V8_BASE + '/plugin-routes';
+
+function stripPluginHostPrefix(rawPath) {
+  let p = String(rawPath || '').trim().split('?')[0];
+  if (!p) return '';
+  if (!p.startsWith('/')) p = '/' + p;
+  for (const base of [MGMT_V8_BASE, MGMT_V0_BASE]) {
+    const marker = base + '/';
+    const idx = p.indexOf(marker);
+    if (idx > 0) {
+      p = p.slice(idx);
+      break;
     }
-    if (lastRejectedKey !== null && key === lastRejectedKey) {
-      const input = document.getElementById('mgmtKey');
-      if (input) input.focus();
-      throw new Error('当前管理密钥验证失败 (401/403)，为防止触发 CPA IP 封禁已拦截请求，请修改正确的密钥后点击「保存密钥」');
-    }
-    headers['Authorization'] = 'Bearer ' + key;
-    headers['X-Management-Key'] = key;
   }
-  const opts = { method, headers };
-  if (body !== null) opts.body = JSON.stringify(body);
-  const res = await fetch(path, opts);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    if (isMgmtRoute && (res.status === 401 || res.status === 403)) {
+  return p;
+}
+
+function canonicalPluginEndpoint(rawPath) {
+  let p = stripPluginHostPrefix(rawPath);
+  if (!p) return '';
+  p = p.replace(/\/+$/, '');
+  const prefixes = [
+    MGMT_V8_PLUGIN_ROUTES_BASE + '/' + PLUGIN_ID,
+    MGMT_V8_BASE,
+    MGMT_V0_BASE
+  ];
+  for (const prefix of prefixes) {
+    if (p === prefix) {
+      p = '';
+      break;
+    }
+    if (p.startsWith(prefix + '/')) {
+      p = p.slice(prefix.length);
+      break;
+    }
+  }
+  p = p.replace(/^\/+/, '');
+  if (p === PLUGIN_ID) return '';
+  if (p.startsWith(PLUGIN_ID + '/')) {
+    p = p.slice(PLUGIN_ID.length + 1);
+  }
+  return p;
+}
+
+function toV8PluginRouteUrl(rawPath) {
+  let p = stripPluginHostPrefix(rawPath);
+  if (!p) return '';
+  const scopedBase = MGMT_V8_PLUGIN_ROUTES_BASE + '/';
+  if (p.startsWith(scopedBase)) {
+    return p;
+  }
+  const v0Prefix = MGMT_V0_BASE + '/';
+  const v8Prefix = MGMT_V8_BASE + '/';
+  if (p.startsWith(v0Prefix)) {
+    p = p.slice(v0Prefix.length);
+  } else if (p.startsWith(v8Prefix)) {
+    p = p.slice(v8Prefix.length);
+  }
+  p = p.replace(/^\/+/, '');
+  if (!p) return '';
+  return scopedBase + PLUGIN_ID + '/' + p;
+}
+
+function buildPluginRouteMap(routes) {
+  const map = new Map();
+  if (!Array.isArray(routes)) return map;
+  for (const entry of routes) {
+    if (!entry || !entry.path) continue;
+    const canonical = canonicalPluginEndpoint(entry.path);
+    const proxyUrl = toV8PluginRouteUrl(entry.path);
+    if (!canonical || !proxyUrl) continue;
+    const m = String(entry.method || '*').trim().toUpperCase() || '*';
+    map.set(m + ' ' + canonical, proxyUrl);
+    if (!map.has('* ' + canonical)) {
+      map.set('* ' + canonical, proxyUrl);
+    }
+  }
+  return map;
+}
+
+async function parseResponsePayload(res) {
+  const rawText = await res.text().catch(() => '');
+  if (!rawText) return {};
+  try {
+    return JSON.parse(rawText);
+  } catch (_) {
+    return { message: rawText };
+  }
+}
+
+function isPluginGenerationMismatch(status, data) {
+  if (status !== 400 && status !== 409 && status !== 412) return false;
+  const text = [
+    data && data.code,
+    data && data.error,
+    data && data.message
+  ].filter(Boolean).join(' ').toLowerCase();
+  return text.includes('generation') || text.includes('sha256') || text.includes('plugin_generation');
+}
+
+async function resolvePluginContext(key, forceRefresh = false) {
+  if (!forceRefresh && pluginV8Context && pluginV8Context.key === key) {
+    return pluginV8Context;
+  }
+  if (!forceRefresh && pluginV8ContextPromise && pluginV8ContextPromise.key === key) {
+    return pluginV8ContextPromise.promise;
+  }
+  const pending = (async () => {
+    const res = await fetch(MGMT_V8_BASE + '/plugins', {
+      method: 'GET',
+      headers: {
+        'Authorization': 'Bearer ' + key,
+        'X-Management-Key': key
+      }
+    });
+    if (res.status === 401 || res.status === 403) {
       lastRejectedKey = key;
+      pluginV8Context = null;
       updateKeyBadge();
       throw new Error('CPA 管理密钥错误 (HTTP ' + res.status + ')，已停止重复请求以防止 IP 被封禁，请核对右上角管理密钥');
     }
+    if (res.status === 404) {
+      const legacyCtx = { mode: 'v0', key, generation: '', sha256: '', routeMap: new Map() };
+      pluginV8Context = legacyCtx;
+      return legacyCtx;
+    }
+    const data = await parseResponsePayload(res);
+    if (!res.ok) {
+      throw new Error(data.error || data.message || ('获取 CPA v8 插件信息失败 (HTTP ' + res.status + ')'));
+    }
+    const list = Array.isArray(data.plugins) ? data.plugins : (Array.isArray(data) ? data : []);
+    const item = list.find(p => String((p && (p.id || p.plugin_id || p.name)) || '') === PLUGIN_ID);
+    if (!item) {
+      throw new Error('在 ' + MGMT_V8_BASE + '/plugins 中未找到插件 ' + PLUGIN_ID + '，请确认插件已加载且启用');
+    }
+    const generation = item.runtime_generation != null
+      ? String(item.runtime_generation).trim()
+      : (item.generation != null ? String(item.generation).trim() : '');
+    const sha256 = String(item.artifact_sha256 || item.sha256 || '').trim();
+    if (!generation) {
+      throw new Error('CPA v8 插件元数据缺少 runtime_generation');
+    }
+    const ctx = {
+      mode: 'v8',
+      key,
+      generation,
+      sha256,
+      routeMap: buildPluginRouteMap(item.management_routes || item.routes || [])
+    };
+    pluginV8Context = ctx;
+    return ctx;
+  })();
+  const entry = { key, promise: pending };
+  pluginV8ContextPromise = entry;
+  try {
+    return await pending;
+  } finally {
+    if (pluginV8ContextPromise === entry) {
+      pluginV8ContextPromise = null;
+    }
+  }
+}
+
+function resolveMgmtRequestUrl(ctx, method, endpoint) {
+  const clean = canonicalPluginEndpoint(endpoint);
+  if (ctx.mode === 'v0') {
+    return MGMT_V0_BASE + '/' + PLUGIN_ID + '/' + clean;
+  }
+  const m = String(method || 'GET').toUpperCase();
+  if (ctx.routeMap && ctx.routeMap.size > 0) {
+    const mapped = ctx.routeMap.get(m + ' ' + clean) || ctx.routeMap.get('* ' + clean);
+    if (mapped) return mapped;
+  }
+  return MGMT_V8_PLUGIN_ROUTES_BASE + '/' + PLUGIN_ID + '/' + PLUGIN_ID + '/' + clean;
+}
+
+async function apiCall(endpoint, method = 'GET', body = null) {
+  const key = getKey();
+  if (!key) {
+    const input = document.getElementById('mgmtKey');
+    if (input) {
+      input.focus();
+      input.style.borderColor = 'var(--warning)';
+    }
+    throw new Error('请先在右上角填入 CPA 管理密钥并点击「保存密钥」');
+  }
+  if (lastRejectedKey !== null && key === lastRejectedKey) {
+    const input = document.getElementById('mgmtKey');
+    if (input) input.focus();
+    throw new Error('当前管理密钥验证失败 (401/403)，为防止触发 CPA IP 封禁已拦截请求，请修改正确的密钥后点击「保存密钥」');
+  }
+
+  const normalizedMethod = String(method || 'GET').toUpperCase();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ctx = await resolvePluginContext(key, attempt > 0);
+    const url = resolveMgmtRequestUrl(ctx, normalizedMethod, endpoint);
+    const headers = {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + key,
+      'X-Management-Key': key
+    };
+    if (ctx.mode === 'v8') {
+      if (ctx.generation) headers['X-CPA-Plugin-Generation'] = ctx.generation;
+      if (ctx.sha256) headers['X-CPA-Plugin-SHA256'] = ctx.sha256;
+    }
+    const opts = { method: normalizedMethod, headers };
+    if (body !== null) opts.body = JSON.stringify(body);
+    const res = await fetch(url, opts);
+    const data = await parseResponsePayload(res);
+    if (res.ok) {
+      return data;
+    }
+    if (res.status === 401 || res.status === 403) {
+      lastRejectedKey = key;
+      pluginV8Context = null;
+      updateKeyBadge();
+      throw new Error('CPA 管理密钥错误 (HTTP ' + res.status + ')，已停止重复请求以防止 IP 被封禁，请核对右上角管理密钥');
+    }
+    if (attempt === 0 && ctx.mode === 'v8' && isPluginGenerationMismatch(res.status, data)) {
+      pluginV8Context = null;
+      continue;
+    }
     throw new Error(data.error || data.message || ('HTTP ' + res.status));
   }
-  return data;
+  throw new Error('插件管理接口请求失败');
 }
 
 async function loadStatus() {
@@ -815,7 +1013,7 @@ async function loadStatus() {
     return;
   }
   try {
-    const data = await apiCall('/v0/management/gemini-web2api/status');
+    const data = await apiCall('status');
     const st = data.status || {};
     const counts = st.accounts || {};
     const state = (st.state || 'STOPPED').toUpperCase();
@@ -1074,7 +1272,7 @@ function renderAccounts(accounts, cooldowns) {
       '<td>' + detailHtml + '</td>' +
       '<td><div style="display:flex; gap:6px; flex-wrap:nowrap; align-items:center;">' +
         clearCooldownBtn +
-        '<button class="sm" onclick="reloginAccount(\'' + escapeJs(acc.id) + '\', \'' + escapeJs(acc.proxy || '') + '\')">隔离重登</button>' +
+        '<button class="sm" onclick="reloginAccount(\'' + escapeJs(acc.id) + '\', \'\')">隔离重登</button>' +
         '<button class="secondary sm" onclick="refreshAccount(\'' + escapeJs(acc.id) + '\')">重新验证</button>' +
         '<button class="secondary sm" onclick="toggleAccount(\'' + escapeJs(acc.id) + '\', ' + (!acc.enabled) + ')">' + (acc.enabled ? '禁用' : '启用') + '</button>' +
         '<button class="danger sm" onclick="deleteAccount(\'' + escapeJs(acc.id) + '\')">删除</button>' +
@@ -1152,10 +1350,14 @@ async function saveAccountProxy(accountId, overrideProxy) {
   } else {
     const input = document.getElementById('proxyInput_' + accountId);
     proxy = input ? input.value.trim() : '';
+    if (proxy && proxy === editingProxyDraft && proxy.includes(':xxxxx@')) {
+      cancelEditProxy();
+      return;
+    }
   }
   try {
     showToast('正在更新账户 ' + accountId + ' 的代理配置...', false);
-    await apiCall('/v0/management/gemini-web2api/accounts/update', 'POST', {
+    await apiCall('accounts/update', 'POST', {
       account_id: accountId,
       proxy: proxy
     });
@@ -1181,7 +1383,7 @@ async function toggleService() {
 async function startService() {
   try {
     showToast('正在启动 Gemini-Web2API 生成服务...', false);
-    await apiCall('/v0/management/gemini-web2api/service/start', 'POST', {});
+    await apiCall('service/start', 'POST', {});
     showToast('生成服务已启动', false);
     await loadStatus();
     loadLogs();
@@ -1193,7 +1395,7 @@ async function startService() {
 
 async function stopService() {
   try {
-    await apiCall('/v0/management/gemini-web2api/service/stop', 'POST', {});
+    await apiCall('service/stop', 'POST', {});
     showToast('生成服务已停止', false);
     await loadStatus();
   } catch (e) {
@@ -1205,7 +1407,7 @@ async function stopService() {
 async function relaunchGuestSession() {
   try {
     showToast('正在初始化/重启访客会话...', false);
-    await apiCall('/v0/management/gemini-web2api/guest/relaunch', 'POST', {});
+    await apiCall('guest/relaunch', 'POST', {});
     showToast('访客会话已重建', false);
     await loadStatus();
     loadLogs();
@@ -1216,7 +1418,7 @@ async function relaunchGuestSession() {
 
 async function stopGuestSession() {
   try {
-    await apiCall('/v0/management/gemini-web2api/guest/stop', 'POST', {});
+    await apiCall('guest/stop', 'POST', {});
     showToast('访客会话已停止', false);
     await loadStatus();
     loadLogs();
@@ -1239,7 +1441,7 @@ async function loginWithChromeBrowser() {
   }
   try {
     showToast('正在启动本机隔离浏览器（Camoufox 优先，缺失时自动回退 Chrome），请登录 Google 账号并进入 Gemini Web...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/login-browser', 'POST', { proxy, browser });
+    const res = await apiCall('accounts/login-browser', 'POST', { proxy, browser });
     const accId = res.account ? res.account.id : '';
     const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox（环境特征已隔离）' : 'Chrome 临时隔离窗口';
     const fallbackNote = (res.browser && res.browser.fallback_from) ? '（Camoufox 启动异常已自动回退）' : '';
@@ -1262,7 +1464,7 @@ async function reloginAccount(id, proxy) {
   const browser = modeSel ? modeSel.value : 'auto';
   try {
     showToast('已为账户 ' + id + ' 启动隔离浏览器（如启用 Camoufox 将自动复用该账户的固定硬件指纹）...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/relogin', 'POST', { account_id: id, proxy: proxy || '', browser });
+    const res = await apiCall('accounts/relogin', 'POST', { account_id: id, proxy: proxy || '', browser });
     const engine = (res.browser && res.browser.engine === 'camoufox') ? 'Camoufox' : 'Chrome';
     showToast('账户 ' + (res.account ? res.account.id : id) + ' 通过 ' + engine + ' 重新登录并更新成功！', false);
     await loadStatus();
@@ -1284,7 +1486,7 @@ async function importCookieAccount() {
   const authUser = parseInt(document.getElementById('accAuthUser').value || '0', 10);
   try {
     showToast('正在验证 Cookie 并导入账户...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts', 'POST', {
+    const res = await apiCall('accounts', 'POST', {
       label, proxy, auth_user: authUser, cookies
     });
     document.getElementById('accCookies').value = '';
@@ -1299,7 +1501,7 @@ async function importCookieAccount() {
 async function refreshAccount(id) {
   try {
     showToast('正在重新验证账户 ' + id + ' 的会话与模型目录...', false);
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/refresh', 'POST', { account_id: id });
+    const res = await apiCall('accounts/refresh', 'POST', { account_id: id });
     showToast('验证成功，共 ' + (res.models_count || 0) + ' 个模型', false);
     loadStatus();
     loadLogs();
@@ -1310,7 +1512,7 @@ async function refreshAccount(id) {
 
 async function toggleAccount(id, enabled) {
   try {
-    await apiCall('/v0/management/gemini-web2api/accounts/update', 'POST', {
+    await apiCall('accounts/update', 'POST', {
       account_id: id, enabled
     });
     loadStatus();
@@ -1322,7 +1524,7 @@ async function toggleAccount(id, enabled) {
 async function deleteAccount(id) {
   if (!confirm('确认删除账户 ' + id + ' 吗？')) return;
   try {
-    await apiCall('/v0/management/gemini-web2api/accounts/delete', 'POST', { account_id: id });
+    await apiCall('accounts/delete', 'POST', { account_id: id });
     showToast('已删除账户 ' + id, false);
     loadStatus();
   } catch (e) {
@@ -1332,7 +1534,7 @@ async function deleteAccount(id) {
 
 async function syncAuthFiles() {
   try {
-    const res = await apiCall('/v0/management/gemini-web2api/accounts/sync-auth', 'POST', {});
+    const res = await apiCall('accounts/sync-auth', 'POST', {});
     showToast('已同步 ' + (res.synced || 0) + ' 个账户至 CLIProxyAPI 凭证目录', false);
   } catch (e) {
     showToast('同步失败: ' + e.message, true);
@@ -1345,7 +1547,7 @@ async function clearCooldowns(accountId, scope = '') {
     return;
   }
   try {
-    await apiCall('/v0/management/gemini-web2api/cooldowns/clear', 'POST', {
+    await apiCall('cooldowns/clear', 'POST', {
       account_id: accountId,
       scope: scope || ''
     });
@@ -1373,7 +1575,7 @@ async function loadLogs() {
     return;
   }
   try {
-    const res = await apiCall('/v0/management/gemini-web2api/logs');
+    const res = await apiCall('logs');
     const logs = res.logs || [];
     const box = document.getElementById('logsBox');
     if (!logs.length) {

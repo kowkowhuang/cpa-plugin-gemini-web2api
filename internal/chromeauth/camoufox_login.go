@@ -22,9 +22,14 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/auth"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
 	"github.com/gorilla/websocket"
 )
+
+// CamoufoxProfileDirName 是单个账号在认证目录下持久化保存的 Camoufox 浏览器资料目录名，
+// 用于在隔离重登时完整复用该账号的 Cookie、登录邮箱记忆、设备信任状态与本地存储（区别于 Chrome 临时无痕登录）。
+const CamoufoxProfileDirName = "camoufox-profile"
 
 var (
 	bidiWSURLPattern = regexp.MustCompile(`ws://[^\s]+`)
@@ -60,21 +65,6 @@ func runCamoufoxLogin(
 	}
 	defer cleanupRelay()
 
-	profileDir, err := os.MkdirTemp("", "gemini-web2api-camoufox-login-*")
-	if err != nil {
-		return IsolatedLoginResult{}, fmt.Errorf("%w: 创建 Camoufox 临时配置目录失败: %v", ErrCamoufoxLaunchFailed, err)
-	}
-	defer func() {
-		for range 8 {
-			if os.RemoveAll(profileDir) == nil {
-				return
-			}
-			time.Sleep(150 * time.Millisecond)
-		}
-	}()
-	tempSubDir := filepath.Join(profileDir, "tmp")
-	_ = os.MkdirAll(tempSubDir, 0o700)
-
 	ffMajor := parseCamoufoxFirefoxMajor(camoufoxVer)
 	fpRootDir := cmp.Or(strings.TrimSpace(req.FingerprintDir), strings.TrimSpace(req.OutputDir))
 	fpAccountDir := resolveFingerprintDir(fpRootDir, req.AccountID)
@@ -82,6 +72,24 @@ func runCamoufoxLogin(
 	if err != nil {
 		return IsolatedLoginResult{}, fmt.Errorf("%w: 准备 Camoufox 指纹配置失败: %v", ErrCamoufoxLaunchFailed, err)
 	}
+
+	profileDir, persistentProfile, profileReused, err := prepareCamoufoxProfileDir(fpRootDir, req.AccountID)
+	if err != nil {
+		return IsolatedLoginResult{}, fmt.Errorf("%w: 创建 Camoufox 配置目录失败: %v", ErrCamoufoxLaunchFailed, err)
+	}
+	profilePromoted := false
+	defer func() {
+		if persistentProfile || profilePromoted {
+			return
+		}
+		removeDirWithRetry(profileDir)
+	}()
+
+	tempSubDir, err := os.MkdirTemp("", "gemini-web2api-camoufox-tmp-*")
+	if err != nil {
+		return IsolatedLoginResult{}, fmt.Errorf("%w: 创建 Camoufox 临时目录失败: %v", ErrCamoufoxLaunchFailed, err)
+	}
+	defer removeDirWithRetry(tempSubDir)
 
 	launchCfg := FilterCamoufoxConfigForBinary(camoufoxBin, fp.Config)
 	prefs, err := buildCamoufoxUserPrefs(browserProxyArg, fp)
@@ -97,11 +105,7 @@ func runCamoufoxLogin(
 		return IsolatedLoginResult{}, fmt.Errorf("%w: %v", ErrCamoufoxLaunchFailed, err)
 	}
 
-	args := []string{
-		"--remote-debugging-port=0",
-		"-no-remote",
-		"-profile", profileDir,
-	}
+	args := buildCamoufoxLaunchArgs(profileDir, false)
 	cmd := exec.Command(camoufoxBin, args...)
 	cmd.Env = env
 	configureIsolatedProcess(cmd)
@@ -127,6 +131,13 @@ func runCamoufoxLogin(
 		close(waitDone)
 	}()
 
+	var releaseProcOnce sync.Once
+	releaseProc := func() {
+		releaseProcOnce.Do(func() {
+			releaseIsolatedProcess(procHandle)
+		})
+	}
+
 	var bidi *bidiClient
 	closeBrowser := func() error {
 		if bidi != nil {
@@ -137,19 +148,19 @@ func runCamoufoxLogin(
 		}
 		select {
 		case <-waitDone:
-			releaseIsolatedProcess(procHandle)
+			releaseProc()
 			return nil
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(4 * time.Second):
 		}
 		if !procExited.Load() {
 			terminateIsolatedProcess(cmd, procHandle)
 		}
 		select {
 		case <-waitDone:
-			releaseIsolatedProcess(procHandle)
+			releaseProc()
 			return nil
 		case <-time.After(2 * time.Second):
-			releaseIsolatedProcess(procHandle)
+			releaseProc()
 			return errors.New("等待 Camoufox 进程退出超时")
 		}
 	}
@@ -157,7 +168,7 @@ func runCamoufoxLogin(
 		if !procExited.Load() {
 			_ = closeBrowser()
 		} else {
-			releaseIsolatedProcess(procHandle)
+			releaseProc()
 		}
 	}()
 
@@ -200,6 +211,14 @@ func runCamoufoxLogin(
 	contexts, err := bidi.listTopContexts(loginCtx)
 	if err != nil || len(contexts) == 0 {
 		return IsolatedLoginResult{}, fmt.Errorf("%w: 获取 Camoufox 初始标签页失败: %v", ErrCamoufoxLaunchFailed, err)
+	}
+	// 若是已有账号首次升级到持久化 Camoufox profile（目录刚新建但存在历史 storage-state.json），
+	// 先将有效 Google Cookie（如 ACCOUNT_CHOOSER / NID / GAPS 等）预注入，避免首次迁移像空白浏览器一样重头输入邮箱。
+	if persistentProfile && !profileReused && fpAccountDir != "" {
+		if seedCookies := loadSeedCookiesFromAccountDir(fpAccountDir); len(seedCookies) > 0 {
+			seeded := bidi.setCookies(loginCtx, seedCookies)
+			logging.Debug(logging.SourceService, "Camoufox 首次迁移持久化资料目录，已预注入历史 Cookie", "account", req.AccountID, "count", seeded)
+		}
 	}
 	if err := bidi.navigate(loginCtx, contexts[0].ID, geminiStartURL); err != nil {
 		return IsolatedLoginResult{}, fmt.Errorf("%w: 导航到 Gemini Web 失败: %v", ErrCamoufoxLaunchFailed, err)
@@ -280,11 +299,21 @@ func runCamoufoxLogin(
 
 	var storagePath string
 	var fpPath string
+	savedProfileDir := ""
 	if fpRootDir != "" {
+		accountDir := filepath.Join(fpRootDir, accountID)
 		// Always persist the exact fingerprint used during login into this account's directory
 		// so future re-logins maintain longitudinal device continuity.
-		if savedPath, saveErr := SaveCamoufoxFingerprint(filepath.Join(fpRootDir, accountID), fp); saveErr == nil {
+		if savedPath, saveErr := SaveCamoufoxFingerprint(accountDir, fp); saveErr == nil {
 			fpPath = savedPath
+		}
+		if persistentProfile {
+			savedProfileDir = profileDir
+		} else if promoted, promoErr := promoteCamoufoxStagingProfile(profileDir, accountDir); promoErr == nil {
+			profilePromoted = true
+			savedProfileDir = promoted
+		} else {
+			logging.Warn(accountID, "保存 Camoufox 账号资料目录失败，下次重登将重新创建资料目录", "错误", promoErr)
 		}
 	}
 	if strings.TrimSpace(req.OutputDir) != "" {
@@ -319,7 +348,90 @@ func runCamoufoxLogin(
 		FingerprintPath:    fpPath,
 		FingerprintReused:  fpReused,
 		FingerprintApplied: true,
+		ProfileDir:         savedProfileDir,
+		ProfileReused:      profileReused,
 	}, nil
+}
+
+func prepareCamoufoxProfileDir(fpRootDir, accountID string) (dir string, persistent bool, reused bool, err error) {
+	accountDir := resolveFingerprintDir(fpRootDir, accountID)
+	if accountDir != "" {
+		profileDir := filepath.Join(accountDir, CamoufoxProfileDirName)
+		reused = camoufoxProfileHasData(profileDir)
+		if err := os.MkdirAll(profileDir, 0o700); err != nil {
+			return "", false, false, err
+		}
+		return profileDir, true, reused, nil
+	}
+	if root := strings.TrimSpace(fpRootDir); root != "" {
+		if err := os.MkdirAll(root, 0o700); err == nil {
+			if staging, mkErr := os.MkdirTemp(root, ".camoufox-profile-staging-*"); mkErr == nil {
+				return staging, false, false, nil
+			}
+		}
+	}
+	tmpDir, err := os.MkdirTemp("", "gemini-web2api-camoufox-login-*")
+	if err != nil {
+		return "", false, false, err
+	}
+	return tmpDir, false, false, nil
+}
+
+func camoufoxProfileHasData(profileDir string) bool {
+	for _, marker := range []string{"cookies.sqlite", "prefs.js", "places.sqlite", "cert9.db"} {
+		if info, err := os.Stat(filepath.Join(profileDir, marker)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func promoteCamoufoxStagingProfile(stagingDir, accountDir string) (string, error) {
+	if strings.TrimSpace(stagingDir) == "" || strings.TrimSpace(accountDir) == "" {
+		return "", errors.New("empty staging or account dir")
+	}
+	if err := os.MkdirAll(accountDir, 0o700); err != nil {
+		return "", err
+	}
+	targetDir := filepath.Join(accountDir, CamoufoxProfileDirName)
+	removeDirWithRetry(targetDir)
+	var lastErr error
+	for range 8 {
+		if err := os.Rename(stagingDir, targetDir); err == nil {
+			return targetDir, nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return "", lastErr
+}
+
+func removeDirWithRetry(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	for range 8 {
+		if err := os.RemoveAll(dir); err == nil || errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func loadSeedCookiesFromAccountDir(accountDir string) []auth.StateCookie {
+	if strings.TrimSpace(accountDir) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(accountDir, storageFileName))
+	if err != nil {
+		return nil
+	}
+	var state auth.StorageState
+	if err := json.Unmarshal(raw, &state); err != nil || len(state.Cookies) == 0 {
+		return nil
+	}
+	return state.Cookies
 }
 
 func resolveFingerprintDir(outputDir string, accountID string) string {
@@ -469,6 +581,28 @@ func encodeFirefoxPrefLiteral(v any) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported Firefox pref type %T", v)
 	}
+}
+
+func buildCamoufoxLaunchArgs(profileDir string, headless bool) []string {
+	args := make([]string, 0, 8)
+	if runtime.GOOS == "windows" {
+		// On Windows GUI subsystem, Firefox/Camoufox launcher detaches and exits with code 0
+		// unless -wait-for-browser is passed. Without it, cmd.Wait() returns immediately and
+		// closing the JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE handle terminates the spawned browser.
+		args = append(args, "-wait-for-browser")
+	}
+	if !headless && (runtime.GOOS == "windows" || runtime.GOOS == "darwin") {
+		args = append(args, "-foreground")
+	}
+	if headless {
+		args = append(args, "-headless")
+	}
+	args = append(args,
+		"--remote-debugging-port=0",
+		"-no-remote",
+		"-profile", profileDir,
+	)
+	return args
 }
 
 func normalizeCamoufoxBiDiURL(raw string) string {

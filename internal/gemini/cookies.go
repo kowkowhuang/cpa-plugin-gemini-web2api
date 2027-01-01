@@ -28,7 +28,11 @@ func (c *Client) replaceCookies(cookies []Cookie) error {
 	c.cookieMu.Lock()
 	c.cookies = next
 	c.httpClient.SetCookieJar(jar)
+	snap := c.cookieSnapshotLocked()
 	c.cookieMu.Unlock()
+	if r := c.Resident(); r != nil {
+		go r.SyncCookies(snap)
+	}
 	return nil
 }
 
@@ -74,14 +78,53 @@ func (c *Client) absorbResponseCookies(requestURL *url.URL, resp *http.Response)
 		c.cookies[key] = cookie
 		changed = true
 	}
+	snap := c.cookieSnapshotLocked()
 	c.cookieMu.Unlock()
 	if !changed {
 		return nil
+	}
+	if r := c.Resident(); r != nil {
+		go r.SyncCookies(snap)
 	}
 	if err := c.saveLatestCookies(); err != nil {
 		return fmt.Errorf("保存账号 Cookie: %w", err)
 	}
 	return nil
+}
+
+// CookiesSnapshot 返回账号当前 Cookie 快照（供常驻浏览器热加载使用）
+func (c *Client) CookiesSnapshot() []Cookie {
+	return c.cookieSnapshot()
+}
+
+// MergeCookies 将常驻浏览器中刷新的 Cookie 无损合并到当前客户端并落盘，不删除其他既有 Cookie
+func (c *Client) MergeCookies(incoming []Cookie) error {
+	if len(incoming) == 0 {
+		return nil
+	}
+	c.cookieMu.Lock()
+	changed := false
+	for _, cookie := range incoming {
+		if cookie.Name == "" || cookie.Value == "" {
+			continue
+		}
+		cookie = normalizeCookie(cookie, "gemini.google.com")
+		key := cookieKey(cookie)
+		existing, exists := c.cookies[key]
+		if exists && existing.Value == cookie.Value && existing.Expires == cookie.Expires {
+			continue
+		}
+		c.cookies[key] = cookie
+		if target, err := cookieURL(cookie); err == nil {
+			c.httpClient.GetCookieJar().SetCookies(target, []*http.Cookie{toHTTPCookie(cookie)})
+		}
+		changed = true
+	}
+	c.cookieMu.Unlock()
+	if !changed {
+		return nil
+	}
+	return c.saveLatestCookies()
 }
 
 // saveLatestCookies 在保存锁内读取当前最新 Cookie 快照并落盘，不阻塞内存 Cookie 读取

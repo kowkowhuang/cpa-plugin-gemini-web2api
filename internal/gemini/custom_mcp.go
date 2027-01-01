@@ -265,7 +265,7 @@ func (c *Client) SetCustomMCPToolPermissions(ctx context.Context, appID string, 
 }
 
 func (c *Client) customMCPGraphQLHeader(bootstrap Bootstrap) string {
-	header := withVariantAndTimezone([]any{1, nil, nil, nil, nil, nil, customMCPLanguage, nil, c.features(), nil, nil, nil, nil, nil, nil, nil, c.clientID, []string{bootstrap.BL}}, "")
+	header := withVariantAndTimezone([]any{c.requestSource(), nil, nil, nil, nil, nil, customMCPLanguage, nil, c.features(), nil, nil, nil, nil, nil, nil, nil, c.clientID, []string{bootstrap.BL}}, "")
 	return base64.StdEncoding.EncodeToString(encodeJSPB(header))
 }
 

@@ -26,18 +26,26 @@ type browserCacheEntry struct {
 
 type Plugin struct {
 	mu             sync.RWMutex
+	applyMu        sync.Mutex
+	inflightWG     sync.WaitGroup
 	ctx            context.Context
 	cancel         context.CancelFunc
-	pluginCfg      PluginConfig
-	appCfg         config.Config
-	dataDir        string
-	runtime        *app.PluginRuntime
+	pluginCfg        PluginConfig
+	appCfg           config.Config
+	dataDir          string
+	mgmtBasePath     string
+	resourceBasePath string
+	runtime          *app.PluginRuntime
 	hostCall       HostCallFunc
 	loginStateMu   sync.Mutex
 	loginStates    map[string]*loginSessionState
 	chromeLogin    sync.Mutex
 	browserCacheMu sync.Mutex
 	browserCache   *browserCacheEntry
+	catalogCacheMu sync.RWMutex
+	catalogCache   *modelCatalogCache
+	hostAliasesMu  sync.RWMutex
+	hostAliases    map[string][]pluginapi.ModelAlias
 	serviceStopped atomic.Bool
 	lastRegisterNs atomic.Int64
 	rrCursor       atomic.Uint64
@@ -63,6 +71,58 @@ func NewPlugin(hostCall HostCallFunc) *Plugin {
 		hostCall:    hostCall,
 		loginStates: make(map[string]*loginSessionState),
 	}
+}
+
+const (
+	defaultManagementBasePath = "/v0/management"
+	defaultResourceBasePath   = "/v0/resource/plugins/" + PluginID
+)
+
+func normalizeRoutePrefix(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	return p
+}
+
+func (p *Plugin) setManagementPaths(basePath, resourceBasePath string) {
+	bp := normalizeRoutePrefix(basePath)
+	rp := normalizeRoutePrefix(resourceBasePath)
+	p.mu.Lock()
+	if bp != "" {
+		p.mgmtBasePath = bp
+	}
+	if rp != "" {
+		p.resourceBasePath = rp
+	}
+	p.mu.Unlock()
+}
+
+func (p *Plugin) managementBasePath() string {
+	p.mu.RLock()
+	bp := p.mgmtBasePath
+	p.mu.RUnlock()
+	if bp != "" {
+		return bp
+	}
+	return defaultManagementBasePath
+}
+
+func (p *Plugin) resourceBasePathValue() string {
+	p.mu.RLock()
+	rp := p.resourceBasePath
+	p.mu.RUnlock()
+	if rp != "" {
+		return rp
+	}
+	return defaultResourceBasePath
 }
 
 func (p *Plugin) SetHostCall(fn HostCallFunc) {
@@ -101,7 +161,11 @@ func (p *Plugin) invalidateBrowserCache() {
 }
 
 func (p *Plugin) Runtime() (*app.PluginRuntime, error) {
-	if p.serviceStopped.Load() {
+	return p.ensureRuntime(false)
+}
+
+func (p *Plugin) ensureRuntime(allowStopped bool) (*app.PluginRuntime, error) {
+	if !allowStopped && p.serviceStopped.Load() {
 		return nil, pluginabi.NewError("service_stopped", "gemini-web2api service is currently stopped", 503)
 	}
 	p.mu.RLock()
@@ -112,6 +176,9 @@ func (p *Plugin) Runtime() (*app.PluginRuntime, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !allowStopped && p.serviceStopped.Load() {
+		return nil, pluginabi.NewError("service_stopped", "gemini-web2api service is currently stopped", 503)
+	}
 	if p.runtime != nil {
 		return p.runtime, nil
 	}
@@ -122,7 +189,10 @@ func (p *Plugin) Runtime() (*app.PluginRuntime, error) {
 	p.pluginCfg = pcfg
 	p.appCfg = cfg
 	p.dataDir = dataDir
-	rt, err = app.NewPluginRuntime(p.ctx, cfg, dataDir, boolOrDefault(pcfg.AutoStart, true), boolOrDefault(pcfg.GuestEnabled, true))
+	stopped := p.serviceStopped.Load()
+	autoStart := !stopped && boolOrDefault(pcfg.AutoStart, true)
+	guestEnabled := !stopped && boolOrDefault(pcfg.GuestEnabled, true)
+	rt, err = app.NewPluginRuntime(p.ctx, cfg, dataDir, autoStart, guestEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +289,7 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 	case pluginabi.MethodCommandLineExecute, "cli.execute":
 		return p.handleCLIRun(raw)
 	case pluginabi.MethodManagementRegister, "management.routes":
-		return p.handleManagementRegister()
+		return p.handleManagementRegister(raw)
 	case pluginabi.MethodManagementHandle:
 		return p.handleManagementHandle(raw)
 
@@ -293,6 +363,56 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 					Default:     "round-robin",
 					EnumValues:  []string{"round-robin", "fill-first"},
 					Description: "Account load balancing strategy (round-robin or fill-first)",
+				},
+				{
+					Name:        "client_profile",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     config.Defaults["CLIENT_PROFILE"],
+					EnumValues:  []string{"desktop", "web"},
+					Description: "Upstream client identity profile: desktop (Windows Gemini Desktop App SOURCE_JXP=40) or web (Chrome browser SOURCE_BARD_WEB=1)",
+				},
+				{
+					Name:        "resident_worker",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     config.Defaults["RESIDENT_WORKER"],
+					EnumValues:  []string{"waa", "browser", "off"},
+					Description: "Resident BotGuard worker mode: waa (default, lightweight in-process SpiderMonkey WAA ~30-60MB RAM, zero Chrome), browser (isolated shared headless Chrome), or off",
+				},
+				{
+					Name:        "warm_workers",
+					Type:        pluginapi.ConfigFieldTypeInteger,
+					Default:     -1,
+					Description: "Number of ready accounts to pre-warm on startup: -1 warms all ready accounts, 0 uses pure on-demand lazy activation, N > 0 pre-warms first N accounts",
+				},
+				{
+					Name:        "max_active_workers",
+					Type:        pluginapi.ConfigFieldTypeInteger,
+					Default:     0,
+					Description: "Maximum concurrent active resident workers in memory: 0 is unlimited, N > 0 evicts least-recently-used idle workers back to standby",
+				},
+				{
+					Name:        "warm_startup_concurrency",
+					Type:        pluginapi.ConfigFieldTypeInteger,
+					Default:     2,
+					Description: "Maximum concurrent cold-start worker initializations during startup warmup (default 2)",
+				},
+				{
+					Name:        "waa_shards",
+					Type:        pluginapi.ConfigFieldTypeInteger,
+					Default:     0,
+					Description: "Maximum SpiderMonkey JSContext shard OS threads for waa mode: 0 auto-scales clamp(GOMAXPROCS/2, 2, 6), positive integer sets explicit cap (1-16)",
+				},
+				{
+					Name:        "resident_browser",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     false,
+					Description: "Legacy alias for resident_worker: browser (kept for backwards compatibility when resident_worker is omitted)",
+				},
+				{
+					Name:        "publish_unprefixed_models",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     false,
+					Description: "Publish unprefixed catalog IDs for existing clients while keeping explicit routing aliases",
 				},
 				{
 					Name:        "route_unprefixed_models",
@@ -406,8 +526,8 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 				{
 					Name:        "model_prefix",
 					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "gemini-web/",
-					Description: "Model routing prefix for explicit Gemini Web routing",
+					Default:     "web/",
+					Description: "Model ID and routing prefix for all Gemini Web models (default: web/)",
 				},
 				{
 					Name:        "account_cooldown",
@@ -461,7 +581,7 @@ func (p *Plugin) handleRegister(raw []byte) (any, error) {
 				"anthropic",
 				"gemini",
 			},
-			RequestLifecyclePlugin: true,
+			RequestLifecyclePlugin: false,
 			CommandLinePlugin:      true,
 			ManagementAPI:          true,
 			QuotaProvider:          true,
@@ -474,11 +594,15 @@ func (p *Plugin) handleReload(raw []byte) (any, error) {
 }
 
 func (p *Plugin) applyConfig(configYAML []byte) error {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+
 	pcfg, cfg, dataDir, err := ParsePluginConfig(configYAML)
 	if err != nil {
 		return err
 	}
 	p.invalidateBrowserCache()
+	p.invalidateCatalogCache()
 
 	p.mu.Lock()
 	prevRT := p.runtime
@@ -488,6 +612,7 @@ func (p *Plugin) applyConfig(configYAML []byte) error {
 	p.dataDir = dataDir
 	p.lastRegisterNs.Store(time.Now().UnixNano())
 	p.serviceStopped.Store(false)
+	baseCtx := p.ctx
 
 	var oldRT *app.PluginRuntime
 	if dirChanged {
@@ -496,24 +621,27 @@ func (p *Plugin) applyConfig(configYAML []byte) error {
 		prevRT = nil
 	}
 	rt := prevRT
-	created := false
-	if rt == nil {
-		rt, err = app.NewPluginRuntime(p.ctx, cfg, dataDir, boolOrDefault(pcfg.AutoStart, true), boolOrDefault(pcfg.GuestEnabled, true))
-		if err != nil {
-			p.mu.Unlock()
-			if oldRT != nil {
-				_ = oldRT.Close()
-			}
-			return err
-		}
-		p.runtime = rt
-		created = true
-	}
 	p.mu.Unlock()
 
+	// Close the replaced runtime BEFORE creating the new one so oldRT.Close()
+	// does not close the newly opened global rotating log file.
 	if oldRT != nil {
 		_ = oldRT.Close()
 	}
+
+	created := false
+	if rt == nil {
+		newRT, newErr := app.NewPluginRuntime(baseCtx, cfg, dataDir, boolOrDefault(pcfg.AutoStart, true), boolOrDefault(pcfg.GuestEnabled, true))
+		if newErr != nil {
+			return newErr
+		}
+		p.mu.Lock()
+		p.runtime = newRT
+		p.mu.Unlock()
+		rt = newRT
+		created = true
+	}
+
 	if !created && rt != nil {
 		rt.ApplyConfig(cfg, boolOrDefault(pcfg.GuestEnabled, true))
 		if rt.Accounts != nil {
@@ -542,6 +670,9 @@ func (p *Plugin) handleQuiesce() (any, error) {
 }
 
 func (p *Plugin) handleShutdown() (any, error) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+
 	p.serviceStopped.Store(true)
 	p.mu.Lock()
 	rt := p.runtime
@@ -550,18 +681,32 @@ func (p *Plugin) handleShutdown() (any, error) {
 	cancel := p.cancel
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.mu.Unlock()
+
+	// Cancel inflight requests first and wait for background stream handlers
+	// to exit before closing the runtime or letting the host clear FFI tables.
+	if cancel != nil {
+		cancel()
+	}
+	inflightDone := make(chan struct{})
+	go func() {
+		p.inflightWG.Wait()
+		close(inflightDone)
+	}()
+	select {
+	case <-inflightDone:
+	case <-time.After(10 * time.Second):
+	}
+
 	p.loginStateMu.Lock()
 	clear(p.loginStates)
 	p.loginStateMu.Unlock()
 	p.invalidateBrowserCache()
+	p.invalidateCatalogCache()
 	if syncAuth {
 		p.setHostAuthFilesDisabled(rt, true)
 	}
 	if rt != nil {
 		_ = rt.Close()
-	}
-	if cancel != nil {
-		cancel()
 	}
 	return struct{}{}, nil
 }

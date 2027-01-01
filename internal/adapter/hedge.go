@@ -164,7 +164,10 @@ func FirstEventP95(model string) (p95 time.Duration, samples int, ready bool) {
 func hedgeDelay(model string) (time.Duration, bool) {
 	settings := hedgeSettings.Load()
 	model = gemini.CanonicalModelID(model)
-	if !slices.ContainsFunc(settings.Models, func(id string) bool { return gemini.CanonicalModelID(id) == model }) {
+	group := gemini.ModelGroup(model)
+	if !slices.ContainsFunc(settings.Models, func(id string) bool {
+		return gemini.CanonicalModelID(id) == model || gemini.ModelGroup(id) == group
+	}) {
 		return 0, false
 	}
 	if !settings.Auto {
@@ -205,9 +208,10 @@ func (attempt *generationAttempt) rethrow() {
 
 // outputGate 让原请求与备用请求中先出首个内容事件的一方独占客户端输出
 type outputGate struct {
-	mu     sync.Mutex
-	racing bool
-	winner *generationAttempt
+	mu       sync.Mutex
+	canHedge bool
+	racing   bool
+	winner   *generationAttempt
 	// usageSent 表示已输出生成开始时的输入用量，另一方的同类事件不再输出
 	usageSent bool
 }
@@ -259,7 +263,7 @@ func (g *outputGate) emitter(attempt *generationAttempt, onEvent func(gemini.Eve
 		case winner != nil:
 			attempt.cancel()
 			return errSuperseded
-		case !racing && !attempt.hedge:
+		case !racing && !attempt.hedge && (!g.canHedge || !usageOnly(event)):
 			return forward(event)
 		}
 		pending = append(pending, event)
@@ -319,7 +323,7 @@ func yieldingRelease(client *gemini.Client, release func()) (func(), func(), gem
 }
 
 // startAttempt 在后台以 client 执行一次生成，结束时释放请求槽并按结果报告账号状态，被另一方取代、首事件超时或 panic 的尝试不报告账号失败
-func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputGate, client *gemini.Client, accountID string, release func(), hedge bool, allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, model string) *generationAttempt {
+func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputGate, client *gemini.Client, accountID string, release func(), hedge bool, allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, model string, onDone func()) *generationAttempt {
 	attemptCtx, cancelCause := context.WithCancelCause(ctx)
 	cancel := func() { cancelCause(context.Canceled) }
 	attempt := &generationAttempt{
@@ -357,6 +361,9 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 	attemptCtx = gemini.WithSlotYieldController(attemptCtx, suspend)
 	go func() {
 		defer close(attempt.done)
+		if onDone != nil {
+			defer onDone()
+		}
 		defer stopTimeout()
 		defer cancel()
 		defer finish()
@@ -388,7 +395,7 @@ func startAttempt(ctx context.Context, pool *balancer.AccountPool, gate *outputG
 			}
 		}
 		switch {
-		case attempt.err == nil:
+		case attempt.err == nil && attemptCtx.Err() == nil:
 			pool.ReportSuccess(accountID, model)
 		case attemptCtx.Err() == nil && retryableAccountError(attempt.err) && !isOutputMismatchError(attempt.err):
 			if usageLimitError(attempt.err) {
@@ -408,10 +415,10 @@ type hedgeTarget struct {
 }
 
 // raceFirstEvent 以 client 执行原请求，target 不为 nil 时原请求等待首事件超过阈值后向空闲账号发起备用请求，先出首事件的一方继续输出，另一方取消并通知上游停止生成；返回胜出方或最后失败一方的结果与账号
-func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model string, client *gemini.Client, accountID string, release func(), allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, target *hedgeTarget) (generationResult, string, error) {
+func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model string, client *gemini.Client, accountID string, release func(), allowYield bool, run attemptRunner, onEvent func(gemini.Event) error, target *hedgeTarget) (generationResult, string, bool, error) {
 	trace := logging.FromContext(ctx)
-	gate := &outputGate{}
-	primary := startAttempt(ctx, pool, gate, client, accountID, release, false, allowYield, run, onEvent, model)
+	gate := &outputGate{canHedge: target != nil}
+	primary := startAttempt(ctx, pool, gate, client, accountID, release, false, allowYield, run, onEvent, model, nil)
 	var hedge *generationAttempt
 	var check <-chan time.Time
 	if target != nil {
@@ -419,14 +426,9 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		defer timer.Stop()
 		check = timer.C
 	}
-	defer func() {
-		if hedge != nil {
-			activeHedges.Add(-1)
-		}
-	}()
 	primaryClaimed, primaryDone := primary.claimed, primary.done
 	var hedgeClaimed, hedgeDone chan struct{}
-	primaryWins := func() (generationResult, string, error) {
+	primaryWins := func() (generationResult, string, bool, error) {
 		if hedgeDone != nil {
 			hedge.cancel()
 			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "原请求先返回首事件")
@@ -434,9 +436,9 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		}
 		<-primary.done
 		primary.rethrow()
-		return primary.result, primary.accountID, primary.err
+		return primary.result, primary.accountID, false, primary.err
 	}
-	hedgeWins := func() (generationResult, string, error) {
+	hedgeWins := func() (generationResult, string, bool, error) {
 		waited := time.Since(primary.started)
 		reason := ""
 		if primaryDone != nil {
@@ -448,7 +450,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		trace.Progress("INFO", hedge.accountID, "备用请求胜出", "原请求已等待", waited.Round(time.Millisecond))
 		<-hedge.done
 		hedge.rethrow()
-		return hedge.result, hedge.accountID, hedge.err
+		return hedge.result, hedge.accountID, true, hedge.err
 	}
 	for {
 		select {
@@ -460,7 +462,10 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 		case <-primaryDone:
 			primary.rethrow()
 			if ctx.Err() != nil {
-				return primary.result, primary.accountID, primary.err
+				if hedgeDone != nil {
+					hedge.cancel()
+				}
+				return primary.result, primary.accountID, false, primary.err
 			}
 			if primary.err == nil || hedgeDone == nil {
 				return primaryWins()
@@ -475,7 +480,7 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 				return hedgeWins()
 			}
 			if primaryDone == nil {
-				return hedge.result, hedge.accountID, hedge.err
+				return hedge.result, hedge.accountID, true, hedge.err
 			}
 			hedgeClaimed, hedgeDone = nil, nil
 			trace.HedgeSuperseded(hedge.accountID, time.Since(hedge.started), "备用请求失败："+logging.SanitizeError(hedge.err.Error()))
@@ -500,7 +505,9 @@ func raceFirstEvent(ctx context.Context, pool *balancer.AccountPool, model strin
 			gate.racing = true
 			gate.mu.Unlock()
 			trace.Progress("WARN", hedgeAccountID, "备用请求发起", "原请求已等待", time.Since(primary.started).Round(time.Millisecond), "阈值", target.delay.Round(time.Millisecond), "原账号", accountID)
-			hedge = startAttempt(logging.WithRequest(ctx, trace.Hedge()), pool, gate, hedgeClient, hedgeAccountID, hedgeRelease, true, true, target.run, onEvent, model)
+			hedge = startAttempt(logging.WithRequest(ctx, trace.Hedge()), pool, gate, hedgeClient, hedgeAccountID, hedgeRelease, true, true, target.run, onEvent, model, func() {
+				activeHedges.Add(-1)
+			})
 			hedgeClaimed, hedgeDone = hedge.claimed, hedge.done
 		}
 	}

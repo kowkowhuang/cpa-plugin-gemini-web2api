@@ -81,8 +81,14 @@ type outputMismatchError struct {
 // correctableKey 是请求上下文中报告本次回答能否作废并带纠正说明重新生成的函数
 type correctableKey struct{}
 
-// toolOpeningHoldBytes 是带工具的回答开头扣住正文的字节数，期间没有出现声称或拒答的谓语才开始实时输出
+// toolOpeningHoldBytes 是带工具的回答开头出现可疑拒答/额度线索时最多扣住正文的字节数
 const toolOpeningHoldBytes = 600
+
+// toolOpeningFastReleaseBytes 是带工具的回答开头未出现任何拒答或额度线索时的快速放行字节阈值，降低首字延迟
+const toolOpeningFastReleaseBytes = 96
+
+// toolOpeningClauseReleaseBytes 是带工具的回答首句已出现句末标点或换行且无拒答线索时的提前放行字节阈值
+const toolOpeningClauseReleaseBytes = 48
 
 func (e *outputMismatchError) Error() string { return e.err.Error() }
 func (e *outputMismatchError) Unwrap() error { return e.err }
@@ -117,7 +123,8 @@ type streamProjection struct {
 
 func newStreamProjection(bridge ToolBridge, includeThought bool) *streamProjection {
 	disallowHostedTools := bridge.disallowsHostedTools()
-	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.WebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || disallowHostedTools || fakeStream.Load()
+	// 仅在强制要求搜索（RequireWebSearch）时整包缓冲正文；客户端仅声明可选 web_search（如 Codex Desktop 默认挂载）时放行 48/96B 实时正文流，待上游真正推送 EventCitations 再按需收口
+	holdAll := len(bridge.JSONSchema) > 0 || len(bridge.Enum) > 0 || bridge.RequireWebSearch || bridge.RequireImageGeneration || bridge.RequireCodeExecution || bridge.RequireHostedTool || disallowHostedTools || fakeStream.Load()
 	gateCalls := len(bridge.Definitions) > 0 && !holdAll
 	return &streamProjection{
 		bridge:         bridge,
@@ -150,7 +157,7 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	if event.Candidate != 0 {
 		return nil
 	}
-	if event.Kind == gemini.EventCode || event.Kind == gemini.EventMedia || event.Kind == gemini.EventMCPTool {
+	if event.Kind == gemini.EventCode || event.Kind == gemini.EventMedia || event.Kind == gemini.EventMCPTool || (event.Kind == gemini.EventCitations && p.bridge.WebSearch) {
 		p.bufferText = true
 		p.gateCalls = false
 		return nil
@@ -170,7 +177,7 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	if event.Kind == gemini.EventText && p.gateCalls {
 		safe, held, call := splitCallGate(p.sentText.String(), p.heldText+event.Delta)
 		p.gateCalls = !call
-		if opening := safe + held; p.holdOpening && !call && (p.quotaClaim || len(opening) < toolOpeningHoldBytes || p.excuseOpening(opening)) {
+		if opening := safe + held; p.holdOpening && !call && p.shouldHoldOpening(opening) {
 			p.heldText = opening
 			return nil
 		}
@@ -200,6 +207,30 @@ func (p *streamProjection) project(event gemini.Event, emit func(gemini.Event) e
 	return p.send(event, emit)
 }
 
+// shouldHoldOpening 判断带工具请求的正文开头是否仍需暂扣：命中额度/拒答谓语时持续暂扣；出现可疑触发词时扣满 toolOpeningHoldBytes；正常作答在首个短分句后立即放行
+func (p *streamProjection) shouldHoldOpening(opening string) bool {
+	if p.quotaClaim || p.excuseOpening(opening) {
+		return true
+	}
+	if len(opening) >= toolOpeningHoldBytes {
+		return false
+	}
+	if suspiciousToolOpening(opening) {
+		return true
+	}
+	if len(opening) >= toolOpeningFastReleaseBytes {
+		return false
+	}
+	return len(opening) < toolOpeningClauseReleaseBytes || !hasClauseBoundary(opening)
+}
+
+func hasClauseBoundary(text string) bool {
+	return strings.ContainsAny(text, "\n。！？；") ||
+		strings.Contains(text, ". ") ||
+		strings.Contains(text, "! ") ||
+		strings.Contains(text, "? ")
+}
+
 // excuseOpening 报告扣住的正文开头是否出现额度声称或不超过 toolRefusalMaxRunes 个字符的拒答谓语，出现额度声称时记入 quotaClaim
 func (p *streamProjection) excuseOpening(opening string) bool {
 	p.quotaClaim = matches(toolQuotaClaims, opening)
@@ -211,8 +242,10 @@ func (p *streamProjection) keepSentText(output *CandidateOutput) {
 	if !p.textRewritten {
 		return
 	}
+	sent := p.sentText.String()
 	text := []rune(output.Text)
-	output.Text = p.sentText.String() + string(text[min(p.textRunes, len(text)):])
+	output.Text = sent + string(text[min(p.textRunes, len(text)):])
+	p.textRunes = utf8.RuneCountInString(sent)
 }
 
 // send 发出一段增量并记录已发出的内容
@@ -268,11 +301,10 @@ func alignedLength(sent, snapshot []rune) (position int, aligned bool) {
 	}
 	text, expected := string(snapshot), len(string(sent))
 	distance := func(end int) int { return max(end-expected, expected-end) }
-	for size := min(len(sent), alignWindow); size >= alignMinimum; size-- {
-		tail := string(sent[len(sent)-size:])
+	searchIn := func(start, limit int, tail string) int {
 		best := -1
-		for offset := 0; ; {
-			index := strings.Index(text[offset:], tail)
+		for offset := start; offset < limit; {
+			index := strings.Index(text[offset:limit], tail)
 			if index < 0 {
 				break
 			}
@@ -280,6 +312,17 @@ func alignedLength(sent, snapshot []rune) (position int, aligned bool) {
 				best = end
 			}
 			offset += index + 1
+		}
+		return best
+	}
+	const localRadius = 4096
+	winStart := max(0, expected-localRadius)
+	winEnd := min(len(text), expected+localRadius)
+	for size := min(len(sent), alignWindow); size >= alignMinimum; size-- {
+		tail := string(sent[len(sent)-size:])
+		best := searchIn(winStart, winEnd, tail)
+		if best < 0 && (winStart > 0 || winEnd < len(text)) {
+			best = searchIn(0, len(text), tail)
 		}
 		if best >= 0 {
 			return utf8.RuneCountInString(text[:best]), true
@@ -419,7 +462,7 @@ func runGenerationAttempts(
 		sessionKey = ""
 	}
 	releaseSession := func() {}
-	if policy == sessionCreate && sessionKey != "" {
+	if sessionKey != "" {
 		var err error
 		releaseSession, err = conversations.acquire(ctx, sessionKey)
 		if err != nil {
@@ -551,9 +594,9 @@ func runGenerationAttempts(
 			}
 		}
 		attemptSessionKey, attemptNewSession := sessionKey, newSession
-		var attemptLocalCalled atomic.Bool
+		var primaryLocalCalled, hedgeLocalCalled atomic.Bool
 		run := func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
-			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &attemptLocalCalled, emit)
+			return runGenerationWithClient(ctx, pool, client, accountID, attemptSessionKey, attemptNewSession, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &primaryLocalCalled, emit)
 		}
 		var target *hedgeTarget
 		if !localExclusive {
@@ -563,11 +606,11 @@ func runGenerationAttempts(
 					hedgeSessionKey = sessionKey
 				}
 				target = &hedgeTarget{delay: delay, excluded: excludedAccountIDs, run: func(ctx context.Context, client *gemini.Client, accountID string, emit func(gemini.Event) error) (generationResult, error) {
-					return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &attemptLocalCalled, emit)
+					return runGenerationWithClient(ctx, pool, client, accountID, hedgeSessionKey, true, requestedModel, responseID, media, thinkingLevel, bridge, prepare, &hedgeLocalCalled, emit)
 				}}
 			}
 		}
-		result, winnerID, err := raceFirstEvent(ctx, pool, requestedModel, client, accountID, releaseRequest, !localExclusive, run, onEvent, target)
+		result, winnerID, winnerWasHedge, err := raceFirstEvent(ctx, pool, requestedModel, client, accountID, releaseRequest, !localExclusive, run, onEvent, target)
 		accountID = winnerID
 		if err == nil {
 			result.Model = cmp.Or(result.Model, requestedModel)
@@ -587,7 +630,11 @@ func runGenerationAttempts(
 		if ctx.Err() != nil {
 			return generationResult{}, accountID, err
 		}
-		if attemptLocalCalled.Load() {
+		winnerLocalCalled := primaryLocalCalled.Load()
+		if winnerWasHedge {
+			winnerLocalCalled = hedgeLocalCalled.Load()
+		}
+		if winnerLocalCalled {
 			status := upstreamStatus(err)
 			if status < 400 {
 				status = http.StatusBadGateway
@@ -995,7 +1042,7 @@ func runGenerationWithClient(
 			}
 		}
 	}
-	if err != nil && len(bridge.Definitions) > 0 && ctx.Err() == nil && callsComplete(accumulator.Primary().Text) {
+	if err != nil && len(bridge.Definitions) > 0 && ctx.Err() == nil && !errors.As(err, new(adapterEmitError)) && callsComplete(accumulator.Primary().Text) {
 		if _, calls, parseErr := bridge.Parse(accumulator.Primary().Text); parseErr == nil && len(calls) > 0 {
 			trace.AttemptFailed(accountID, upstreamStatus(err), err)
 			trace.Progress("WARN", accountID, "回答写完函数调用后上游出错，按已收到的调用正常结束", "原因", err.Error())

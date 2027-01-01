@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,6 +242,9 @@ func TestGuestDisabledPauseStartRaceAndCooldownPreservation(t *testing.T) {
 	mgr2.mu.Unlock()
 	if hasWorkerWhilePaused || hasWatcherWhilePaused {
 		t.Fatalf("expected no worker (%v) or proxy watcher (%v) launched while paused", hasWorkerWhilePaused, hasWatcherWhilePaused)
+	}
+	if verifyErr := mgr2.Verify("cool@example.com"); verifyErr == nil || !strings.Contains(verifyErr.Error(), "已暂停") {
+		t.Fatalf("expected Verify while paused to return explicit paused error, got %v", verifyErr)
 	}
 
 	// Resume(false) must restore saved cooldowns so MarkReady does not wipe them

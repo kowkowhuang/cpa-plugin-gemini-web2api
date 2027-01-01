@@ -48,7 +48,9 @@ func TestLedgerRetention(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	store.prune()
+	if err := store.pruneErr(); err != nil {
+		t.Fatalf("pruneErr failed: %v", err)
+	}
 	for id, kept := range map[string]bool{"request-old": false, "request-kept": true} {
 		var count int
 		if err := store.db.QueryRow(`SELECT COUNT(*) FROM requests WHERE id=?`, id).Scan(&count); err != nil {
@@ -56,6 +58,15 @@ func TestLedgerRetention(t *testing.T) {
 		}
 		if (count == 1) != kept {
 			t.Errorf("请求记录 %s 存在 %d 条，应保留 %v", id, count, kept)
+		}
+	}
+	for _, table := range []string{"hours", "days"} {
+		var count int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&count); err != nil {
+			t.Fatalf("count %s failed: %v", table, err)
+		}
+		if count != 1 {
+			t.Errorf("汇总表 %s 清理后应保留 1 条近期记录，实际 %d 条", table, count)
 		}
 	}
 	for id, kept := range map[string]bool{"resp_old": false, "resp_kept": true} {

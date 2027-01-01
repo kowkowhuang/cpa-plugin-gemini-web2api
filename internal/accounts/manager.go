@@ -22,6 +22,7 @@ import (
 	"github.com/Mag1cFall/Gemini-Web2API/internal/gemini"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/Mag1cFall/Gemini-Web2API/internal/proxypool"
+	"github.com/Mag1cFall/Gemini-Web2API/internal/resident"
 )
 
 // Settings 是账号生命周期使用的配置
@@ -38,6 +39,24 @@ type Settings struct {
 	AuthDir string
 	// Concurrency 是每个账号同时进行的上游请求数
 	Concurrency int
+	// ClientProfile 是账号上游请求模拟身份（"desktop" 或 "web"）
+	ClientProfile string
+	// DataDir 是插件数据目录，用于存放 WAA 解释器磁盘缓存等持久化文件
+	DataDir string
+	// ResidentWorker 控制常驻 Worker 模式："waa" | "browser" | "off"（空且 ResidentBrowser=false 时默认 off）
+	ResidentWorker string
+	// WarmWorkers 控制启动预热数量（-1 全部，0 按需懒加载，N > 0 预热前 N 个）
+	WarmWorkers int
+	// MaxActiveWorkers 控制活跃常驻 Worker 上限（0 不限，N > 0 超限时 LRU 淘汰）
+	MaxActiveWorkers int
+	// WarmStartupConcurrency 控制冷启动预热并发度（<= 0 默认 2）
+	WarmStartupConcurrency int
+	// WAAShards 控制 SpiderMonkey 分片线程上限（<= 0 自动）
+	WAAShards int
+	// ResidentBrowser 旧版兼容项：未显式配置 ResidentWorker 且为真时启用无头 Chrome 常驻模式
+	ResidentBrowser bool
+	// ChromePath 是可选的本机 Chrome / Chromium / Edge / Brave 路径覆盖
+	ChromePath string
 	// GuestEnabled 表示是否启用访客会话
 	GuestEnabled bool
 }
@@ -70,6 +89,25 @@ type Manager struct {
 	guestEnabled bool
 	// pausedCooldowns 在 Pause 期间按账号暂存尚未过期的运行期冷却，Resume 启动时恢复
 	pausedCooldowns map[string][]balancer.Cooldown
+	// resident 是统一常驻 Worker 管理器（支持进程内 SpiderMonkey WAA 与无头 Chrome 两种后端）
+	resident *resident.Manager
+}
+
+func buildResidentManagerOptions(settings Settings) resident.ManagerOptions {
+	mode := resident.NormalizeWorkerMode(settings.ResidentWorker, settings.ResidentBrowser, resident.WorkerModeOff)
+	cacheDir := ""
+	if strings.TrimSpace(settings.DataDir) != "" {
+		cacheDir = filepath.Join(strings.TrimSpace(settings.DataDir), "waa-cache")
+	}
+	return resident.ManagerOptions{
+		Mode:                   mode,
+		WarmWorkers:            settings.WarmWorkers,
+		MaxActiveWorkers:       settings.MaxActiveWorkers,
+		WarmStartupConcurrency: settings.WarmStartupConcurrency,
+		WAAShards:              settings.WAAShards,
+		CacheDir:               cacheDir,
+		ChromePath:             strings.TrimSpace(settings.ChromePath),
+	}
 }
 
 // initsPerExit 是同一出口上同时进行的账号初始化数
@@ -96,6 +134,7 @@ func New(ctx context.Context, pool *balancer.AccountPool, settings Settings) *Ma
 		ctx: ctx, pool: pool, settings: settings, accounts: make(map[string]*managed),
 		proxies: proxypool.New(config.SplitList(settings.Proxy)), proxyCheck: make(chan struct{}, 1),
 		guestEnabled: settings.GuestEnabled,
+		resident: resident.NewManager(ctx, buildResidentManagerOptions(settings)),
 	}
 	pool.OnTransportError(manager.requestProxyCheck)
 	pool.OnCaptcha(manager.handleCaptcha)
@@ -132,6 +171,14 @@ func (m *Manager) Settings() Settings {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.settings
+}
+
+// ResidentStatus 返回常驻模拟客户端池与各账号热加载状态
+func (m *Manager) ResidentStatus() resident.PoolStatus {
+	if m == nil || m.resident == nil {
+		return resident.PoolStatus{Accounts: []resident.AccountStatus{}}
+	}
+	return m.resident.Status()
 }
 
 // Start 登记并启动全部账号与访客会话，返回后首轮初始化全部结束；若启动前已进入 Pause，则仅登记账号不启动后台协程
@@ -225,9 +272,13 @@ func (m *Manager) Pause() {
 		unlock := m.operate(id)
 		_, _ = m.stop(id)
 		if client := m.pool.Client(id); client != nil {
+			client.SetResident(nil)
 			client.CloseIdleConnections()
 		}
 		unlock()
+	}
+	if m.resident != nil {
+		m.resident.StopAll()
 	}
 }
 
@@ -344,8 +395,12 @@ func (m *Manager) Close() {
 			continue
 		}
 		if client := m.pool.Client(acc.AccountID); client != nil {
+			client.SetResident(nil)
 			client.CloseIdleConnections()
 		}
+	}
+	if m.resident != nil {
+		m.resident.Close()
 	}
 }
 
@@ -560,12 +615,21 @@ func (m *Manager) handover(accountID string, client *gemini.Client, previous *ma
 // chromeVersionFor 返回账号当前应使用的 Chrome 主版本，由测试替换以模拟跨版本切换日
 var chromeVersionFor = gemini.ChromeVersion
 
+func (m *Manager) targetChromeVersion(accountID string) int {
+	if gemini.NormalizeClientProfile(m.Settings().ClientProfile) == gemini.ClientProfileDesktop {
+		return gemini.DesktopChromiumMajor()
+	}
+	return chromeVersionFor(accountID)
+}
+
 // launch 创建账号客户端并启动其生命周期，firstDone 在首轮初始化结束或账号停用时调用；有认证文件的账号以文件当前的 Cookie、续签材料与设置启动；previous 不为 nil 时它在新客户端首轮初始化结束前继续处理请求
 func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDoneCh chan struct{}, firstDone func()) {
 	if account.File != nil {
 		account = account.File.Account()
 	}
-	account.Source.Chrome = chromeVersionFor(account.ID)
+	settings := m.Settings()
+	account.Source.ClientProfile = settings.ClientProfile
+	account.Source.Chrome = m.targetChromeVersion(account.ID)
 	account, entry := m.register(account, previous, firstDoneCh, &firstDone)
 	if account.Disabled || m.isPaused() {
 		m.handover(account.ID, nil, previous)
@@ -573,7 +637,6 @@ func (m *Manager) launch(account auth.LoadedAccount, previous *managed, firstDon
 		return
 	}
 
-	settings := m.Settings()
 	account.Source.Concurrency = settings.Concurrency
 	client, err := gemini.NewClient(account.Source, account.ProxyURL, settings.SaveHistory)
 	if err != nil {
@@ -725,7 +788,75 @@ func (m *Manager) run(ctx context.Context, account auth.LoadedAccount, client *g
 		}
 	}
 	first()
+	detachResident := m.attachResidentAsync(ctx, account, client)
+	defer detachResident()
 	m.runRotation(ctx, account, client)
+}
+
+// attachResidentAsync 将就绪账号热加载到常驻 Worker 池（WAA 模式下立即绑定轻量句柄并按配额后台预热，Browser 模式下异步挂载隔离页），返回卸载函数供账号停止/替换/停用时热卸载。
+func (m *Manager) attachResidentAsync(ctx context.Context, account auth.LoadedAccount, client *gemini.Client) func() {
+	if m.resident == nil || !m.resident.Enabled() || client == nil {
+		return func() {}
+	}
+	var (
+		mu       sync.Mutex
+		detached bool
+		attached gemini.ResidentRuntime
+	)
+	profile := m.Settings().ClientProfile
+	cfg := resident.AccountConfig{
+		AccountID:     account.ID,
+		ProxyURL:      account.ProxyURL,
+		ClientProfile: profile,
+		AuthUser:      account.Source.AuthUser,
+		Cookies:       client.CookiesSnapshot,
+		OnCookiesUpdated: func(cookies []gemini.Cookie) {
+			if mergeErr := client.MergeCookies(cookies); mergeErr != nil {
+				logging.Debug(account.ID, "合并常驻 Worker Cookie 失败", "错误", mergeErr)
+			}
+		},
+	}
+	bind := func() {
+		session, err := m.resident.Attach(ctx, cfg)
+		mu.Lock()
+		alreadyDetached := detached
+		if !alreadyDetached && session != nil {
+			attached = session
+		}
+		mu.Unlock()
+
+		if alreadyDetached {
+			if session != nil {
+				m.resident.Detach(account.ID, session)
+			}
+			client.SetResident(nil)
+			return
+		}
+		if session != nil {
+			client.SetResident(session)
+		}
+		if err != nil && ctx.Err() == nil {
+			logging.Warn(account.ID, "账号常驻 Worker 热加载暂未就绪，请求将自动回退无令牌通道并在后台自愈", "错误", err)
+		}
+	}
+	if m.resident.Mode() == resident.WorkerModeWAA {
+		// WAA Attach is non-blocking (warmup runs in background), so bind the handle synchronously before any first request arrives.
+		bind()
+	} else {
+		go bind()
+	}
+
+	return func() {
+		mu.Lock()
+		detached = true
+		sess := attached
+		attached = nil
+		mu.Unlock()
+		client.SetResident(nil)
+		if sess != nil {
+			m.resident.Detach(account.ID, sess)
+		}
+	}
 }
 
 // runRotation 在账号首轮初始化完成后按轮换间隔持续轮换 Cookie，直到 ctx 结束或需要切换 Chrome 主版本
@@ -754,7 +885,7 @@ func (m *Manager) runRotation(ctx context.Context, account auth.LoadedAccount, c
 				m.pool.ClearBackgroundError(account.ID)
 			}
 			logging.Debug(account.ID, "Cookie 轮换完成", "耗时", time.Since(started), "下次", next)
-			if target := chromeVersionFor(account.ID); target != client.ChromeVersion() {
+			if target := m.targetChromeVersion(account.ID); target != client.ChromeVersion() {
 				logging.Info(account.ID, "Chrome 版本池前进，替换账号客户端", "旧版本", client.ChromeVersion(), "新版本", target)
 				go m.replaceClient(account.ID, client)
 				return
@@ -977,6 +1108,7 @@ func (m *Manager) Remove(accountID string) error {
 			return fmt.Errorf("删除认证状态 %s: %w", path, err)
 		}
 		_ = os.Remove(filepath.Join(filepath.Dir(path), chromeauth.CamoufoxFingerprintFileName))
+		_ = os.RemoveAll(filepath.Join(filepath.Dir(path), chromeauth.CamoufoxProfileDirName))
 		_ = os.Remove(filepath.Dir(path))
 	}
 	logging.Info(accountID, "账号已删除")
@@ -1052,7 +1184,8 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 	if account.File != nil {
 		account = account.File.Account()
 	}
-	account.Source.Chrome = chromeVersionFor(account.ID)
+	account.Source.ClientProfile = settings.ClientProfile
+	account.Source.Chrome = m.targetChromeVersion(account.ID)
 	proxy := fixedProxy(account)
 	switch proxy {
 	case "":
@@ -1076,6 +1209,9 @@ func (m *Manager) TemporaryClient(ctx context.Context, accountID string) (*gemin
 // Verify 重新初始化账号并返回结果
 func (m *Manager) Verify(accountID string) error {
 	defer m.operate(accountID)()
+	if m.isPaused() {
+		return fmt.Errorf("服务已暂停，无法验证账号 %q", accountID)
+	}
 	entry, err := m.stop(accountID)
 	if err != nil {
 		return err
@@ -1089,7 +1225,10 @@ func (m *Manager) Verify(accountID string) error {
 	}
 	for _, account := range m.pool.Status().Accounts {
 		if account.AccountID == accountID && account.State != balancer.StateReady && account.State != balancer.StateCooldown {
-			return errors.New(account.LastError)
+			if strings.TrimSpace(account.LastError) != "" {
+				return errors.New(account.LastError)
+			}
+			return fmt.Errorf("账号 %q 验证未就绪 (状态: %s)", accountID, account.State)
 		}
 	}
 	return nil
@@ -1110,6 +1249,20 @@ func (m *Manager) SetSettings(settings Settings) {
 			m.requestProxyCheck()
 		}
 	}
+	prevResOpts := buildResidentManagerOptions(previous)
+	nextResOpts := buildResidentManagerOptions(settings)
+	residentChanged := prevResOpts != nextResOpts
+	residentReattach := prevResOpts.Mode != nextResOpts.Mode || (nextResOpts.Mode == resident.WorkerModeBrowser && prevResOpts.ChromePath != nextResOpts.ChromePath)
+	if m.resident != nil && residentChanged {
+		if residentReattach || nextResOpts.Mode == resident.WorkerModeOff {
+			for _, id := range ids {
+				if client := m.pool.Client(id); client != nil {
+					client.SetResident(nil)
+				}
+			}
+		}
+		m.resident.Configure(nextResOpts)
+	}
 	if paused {
 		return
 	}
@@ -1127,7 +1280,8 @@ func (m *Manager) SetSettings(settings Settings) {
 			}
 			account := entry.account
 			proxyChanged := usesGlobalProxy(account) && m.proxies.Assign(id) != account.ProxyURL
-			if proxyChanged || previous.SaveHistory != settings.SaveHistory || previous.Concurrency != settings.Concurrency {
+			profileChanged := gemini.NormalizeClientProfile(previous.ClientProfile) != gemini.NormalizeClientProfile(settings.ClientProfile)
+			if proxyChanged || profileChanged || (residentReattach && nextResOpts.Mode != resident.WorkerModeOff) || previous.SaveHistory != settings.SaveHistory || previous.Concurrency != settings.Concurrency {
 				_ = m.await(func(firstDone func()) { m.launch(account, entry, nil, firstDone) })
 			}
 		}()
@@ -1221,15 +1375,18 @@ func (m *Manager) ImportState(data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	unlock := m.operate(state.Metadata.ID)
 	m.mu.Lock()
 	existing := m.accounts[state.Metadata.ID]
 	m.mu.Unlock()
+	if err := file.Write(); err != nil {
+		unlock()
+		return "", err
+	}
 	if existing != nil && existing.account.File != nil {
 		existing.account.File.Detach()
 	}
-	if err := file.Write(); err != nil {
-		return "", err
-	}
+	unlock()
 	return m.addFile(file.Path())
 }
 

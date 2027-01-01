@@ -339,18 +339,40 @@ func loadCompactBPE() *compactBPE {
 	}
 }
 
+type bpeSym struct {
+	prev, next int32
+	noMerge    bool
+	start, end int32
+}
+
+type bpeCand struct {
+	left, right, length int32
+	score               float32
+}
+
+const bpePoolMaxCap = 16384
+
+var (
+	bpeSymsPool = sync.Pool{New: func() any { s := make([]bpeSym, 0, 256); return &s }}
+	bpeHeapPool = sync.Pool{New: func() any { s := make([]bpeCand, 0, 256); return &s }}
+)
+
 // count 返回 text 经 Gemma 3 SentencePiece BPE 分词后的 token 数
 func (c *compactBPE) count(text string) int {
 	if text == "" {
 		return 0
 	}
-	text = strings.ReplaceAll(text, " ", "\u2581")
-	type sym struct {
-		prev, next int32
-		noMerge    bool
-		start, end int32
+	if strings.IndexByte(text, ' ') >= 0 {
+		text = strings.ReplaceAll(text, " ", "\u2581")
 	}
-	syms := make([]sym, 0, len(text))
+	symsPtr := bpeSymsPool.Get().(*[]bpeSym)
+	syms := (*symsPtr)[:0]
+	defer func() {
+		if cap(syms) <= bpePoolMaxCap {
+			*symsPtr = syms[:0]
+			bpeSymsPool.Put(symsPtr)
+		}
+	}()
 	for pos := 0; pos < len(text); {
 		rem := text[pos:]
 		found, slen := false, 0
@@ -366,23 +388,26 @@ func (c *compactBPE) count(text string) int {
 			_, slen = utf8.DecodeRuneInString(rem)
 		}
 		idx := int32(len(syms))
-		syms = append(syms, sym{prev: idx - 1, next: idx + 1, noMerge: found, start: int32(pos), end: int32(pos + slen)})
+		syms = append(syms, bpeSym{prev: idx - 1, next: idx + 1, noMerge: found, start: int32(pos), end: int32(pos + slen)})
 		pos += slen
 	}
 	syms[len(syms)-1].next = -1
 
-	type cand struct {
-		left, right, length int32
-		score               float32
-	}
-	heap := make([]cand, 0, len(syms))
-	less := func(a, b cand) bool {
+	heapPtr := bpeHeapPool.Get().(*[]bpeCand)
+	heap := (*heapPtr)[:0]
+	defer func() {
+		if cap(heap) <= bpePoolMaxCap {
+			*heapPtr = heap[:0]
+			bpeHeapPool.Put(heapPtr)
+		}
+	}()
+	less := func(a, b bpeCand) bool {
 		if a.score != b.score {
 			return a.score > b.score
 		}
 		return a.left < b.left
 	}
-	push := func(v cand) {
+	push := func(v bpeCand) {
 		heap = append(heap, v)
 		for i := len(heap) - 1; i > 0; {
 			p := (i - 1) >> 1
@@ -393,7 +418,7 @@ func (c *compactBPE) count(text string) int {
 			i = p
 		}
 	}
-	pop := func() cand {
+	pop := func() bpeCand {
 		top, last := heap[0], heap[len(heap)-1]
 		heap = heap[:len(heap)-1]
 		if len(heap) > 0 {
@@ -421,7 +446,7 @@ func (c *compactBPE) count(text string) int {
 		}
 		merged := text[syms[left].start:syms[right].end]
 		if id, ok := c.lookup(merged); ok {
-			push(cand{left: left, right: right, length: int32(len(merged)), score: c.scores[id]})
+			push(bpeCand{left: left, right: right, length: int32(len(merged)), score: c.scores[id]})
 		}
 	}
 	for i := int32(1); i < int32(len(syms)); i++ {

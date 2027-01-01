@@ -17,6 +17,16 @@ import (
 )
 
 
+// maxJSONRequestBodyBytes 是 JSON API 请求体（含解压后）的最大字节数，避免压缩炸弹或超大请求体导致 OOM
+var maxJSONRequestBodyBytes int64 = 256 << 20
+
+func decompressedBodyLimit(path string) int64 {
+	if strings.HasPrefix(path, "/v1/files") || strings.HasPrefix(path, "/upload/") {
+		return fileUploadLimit
+	}
+	return maxJSONRequestBodyBytes
+}
+
 // DecompressMiddleware 按 Content-Encoding 解压 gzip 与 zstd 请求体，解压在处理函数读取请求体时同步进行，请求体上限作用于解压后的字节，请求结束时关闭解压器
 func DecompressMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -36,7 +46,7 @@ func DecompressMiddleware() gin.HandlerFunc {
 			}
 			body = reader
 		case "zstd":
-			decoder, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderConcurrency(1))
+			decoder, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
 			if err != nil {
 				writeProtocolError(c, http.StatusBadRequest, fmt.Sprintf("请求体不是有效的 %s 数据：%v", encoding, err))
 				c.Abort()
@@ -49,7 +59,7 @@ func DecompressMiddleware() gin.HandlerFunc {
 			return
 		}
 		defer body.Close()
-		c.Request.Body = body
+		c.Request.Body = http.MaxBytesReader(c.Writer, body, decompressedBodyLimit(c.Request.URL.Path))
 		c.Request.Header.Del("Content-Encoding")
 		c.Request.ContentLength = -1
 		c.Next()
@@ -140,6 +150,10 @@ func (capture *bodyCapture) Write(data []byte) (int, error) {
 func (capture *bodyCapture) WriteString(data string) (int, error) {
 	_, _ = capture.response.Write([]byte(data))
 	return capture.ResponseWriter.WriteString(data)
+}
+
+func (capture *bodyCapture) Unwrap() http.ResponseWriter {
+	return capture.ResponseWriter
 }
 
 // body 返回捕获的正文，未捕获时为 nil

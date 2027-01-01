@@ -470,21 +470,39 @@ func geminiFileObject(c *gin.Context, file requestdb.StoredFile) gin.H {
 	return object
 }
 
-// RequestBaseURL 返回客户端访问本服务所用的协议、主机与反向代理的子路径前缀（X-Forwarded-Prefix）
+// RequestBaseURL 返回客户端访问本服务所用的协议、主机与反向代理的子路径前缀（X-Forwarded-Prefix），校验转发头格式避免 URL 注入
 func RequestBaseURL(c *gin.Context) string {
 	scheme := "http"
 	if c.Request.TLS != nil {
 		scheme = "https"
 	}
-	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0]); forwarded != "" {
+	if forwarded := strings.ToLower(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0])); forwarded == "http" || forwarded == "https" {
 		scheme = forwarded
 	}
 	host := c.Request.Host
-	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Host"), ",")[0]); forwarded != "" {
+	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Host"), ",")[0]); forwarded != "" && isValidForwardedHost(forwarded) {
 		host = forwarded
 	}
-	prefix := strings.TrimRight(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Prefix"), ",")[0]), "/")
+	prefix := ""
+	if forwarded := strings.TrimRight(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Prefix"), ",")[0]), "/"); forwarded != "" && isValidForwardedPrefix(forwarded) {
+		prefix = forwarded
+	}
 	return scheme + "://" + host + prefix
+}
+
+func isValidForwardedHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, "/\\@? \t\r\n") {
+		return false
+	}
+	parsed, err := url.Parse("http://" + host)
+	return err == nil && parsed.Host == host && parsed.User == nil && parsed.Path == ""
+}
+
+func isValidForwardedPrefix(prefix string) bool {
+	if !strings.HasPrefix(prefix, "/") || strings.HasPrefix(prefix, "//") {
+		return false
+	}
+	return !strings.ContainsAny(prefix, " \t\r\n?#@\\")
 }
 
 // writeGeminiFileNotFound 与官方一样以 403 PERMISSION_DENIED 返回不存在的文件
@@ -731,7 +749,7 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 			return
 		}
 		written, copyErr := io.Copy(output, io.LimitReader(c.Request.Body, remaining+1))
-		output.Close()
+		closeErr := output.Close()
 		session.size += written
 		if session.size > fileUploadLimit {
 			session.closed = true
@@ -744,6 +762,10 @@ func continueGeminiUpload(c *gin.Context, store *requestdb.Store, uploadID strin
 		}
 		if copyErr != nil {
 			writeGeminiError(c, http.StatusBadRequest, "INVALID_ARGUMENT", copyErr.Error())
+			return
+		}
+		if closeErr != nil {
+			writeGeminiError(c, http.StatusInternalServerError, "INTERNAL", closeErr.Error())
 			return
 		}
 	}

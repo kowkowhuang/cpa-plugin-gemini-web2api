@@ -17,41 +17,66 @@ var upstreamIdleTimeout = 600 * time.Second
 // errUpstreamIdle 表示上游请求长时间没有收发数据
 var errUpstreamIdle = errors.New("官网连接长时间没有收发数据")
 
+// idleGuard 同步请求/响应正文的并发 Reset 与 Close，防止已停止的 AfterFunc 定时器被重新武装
+type idleGuard struct {
+	mu     sync.Mutex
+	closed bool
+	timer  *time.Timer
+	cancel context.CancelCauseFunc
+}
+
+func (g *idleGuard) reset(d time.Duration) {
+	g.mu.Lock()
+	if !g.closed {
+		g.timer.Reset(d)
+	}
+	g.mu.Unlock()
+}
+
+func (g *idleGuard) stop() {
+	g.mu.Lock()
+	if !g.closed {
+		g.closed = true
+		g.timer.Stop()
+		g.cancel(nil)
+	}
+	g.mu.Unlock()
+}
+
 // doIdle 以 do 发出请求，请求连续 idle 没有收发数据时取消
 func doIdle(do func(*http.Request) (*http.Response, error), req *http.Request, idle time.Duration) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(req.Context())
-	timer := time.AfterFunc(idle, func() { cancel(errUpstreamIdle) })
+	guard := &idleGuard{
+		timer:  time.AfterFunc(idle, func() { cancel(errUpstreamIdle) }),
+		cancel: cancel,
+	}
 	req = req.WithContext(ctx)
 	if req.Body != nil && req.Body != http.NoBody {
-		req.Body = &idleReader{ReadCloser: req.Body, ctx: ctx, timer: timer, idle: idle}
+		req.Body = &idleReader{ReadCloser: req.Body, ctx: ctx, guard: guard, idle: idle}
 	}
 	resp, err := do(req)
 	if err != nil {
-		timer.Stop()
-		cancel(nil)
+		guard.stop()
 		return nil, idleError(ctx, idle, err)
 	}
-	timer.Reset(idle)
-	resp.Body = &idleReader{ReadCloser: resp.Body, ctx: ctx, timer: timer, idle: idle, done: func() {
-		timer.Stop()
-		cancel(nil)
-	}}
+	guard.reset(idle)
+	resp.Body = &idleReader{ReadCloser: resp.Body, ctx: ctx, guard: guard, idle: idle, stopOnClose: true}
 	return resp, nil
 }
 
-// idleReader 是每读到数据就重新计时的请求或响应正文，done 在响应正文关闭时结束计时
+// idleReader 是每读到数据就重新计时的请求或响应正文，stopOnClose 为真时在关闭时结束计时
 type idleReader struct {
 	io.ReadCloser
-	ctx   context.Context
-	timer *time.Timer
-	idle  time.Duration
-	done  func()
+	ctx         context.Context
+	guard       *idleGuard
+	idle        time.Duration
+	stopOnClose bool
 }
 
 func (r *idleReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	if n > 0 {
-		r.timer.Reset(r.idle)
+		r.guard.reset(r.idle)
 	}
 	if err != nil && err != io.EOF {
 		err = idleError(r.ctx, r.idle, err)
@@ -60,8 +85,8 @@ func (r *idleReader) Read(p []byte) (int, error) {
 }
 
 func (r *idleReader) Close() error {
-	if r.done != nil {
-		r.done()
+	if r.stopOnClose {
+		r.guard.stop()
 	}
 	return r.ReadCloser.Close()
 }

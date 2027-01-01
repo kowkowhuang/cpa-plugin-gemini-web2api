@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Mag1cFall/Gemini-Web2API/internal/logging"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -471,8 +473,28 @@ func validateJSONSchema(schemaDocument json.RawMessage, instanceDocument []byte)
 // schemaResourceURL 是编译请求中 JSON Schema 时的资源地址，校验错误以它指代该 Schema
 const schemaResourceURL = "mem:///schema.json"
 
-// compileJSONSchema 编译请求中的 JSON Schema，$ref 只解析该 Schema 自身与 JSON Schema 元 Schema，不读取本机文件
+const maxCompiledSchemas = 256
+
+type compiledSchemaEntry struct {
+	schema *jsonschema.Schema
+	err    error
+}
+
+var compiledSchemaCache = struct {
+	sync.RWMutex
+	items map[[32]byte]compiledSchemaEntry
+}{items: make(map[[32]byte]compiledSchemaEntry)}
+
+// compileJSONSchema 编译请求中的 JSON Schema，$ref 只解析该 Schema 自身与 JSON Schema 元 Schema，不读取本机文件，并按内容哈希缓存编译结果
 func compileJSONSchema(schemaDocument json.RawMessage) (*jsonschema.Schema, error) {
+	key := sha256.Sum256(schemaDocument)
+	compiledSchemaCache.RLock()
+	cached, ok := compiledSchemaCache.items[key]
+	compiledSchemaCache.RUnlock()
+	if ok {
+		return cached.schema, cached.err
+	}
+
 	compiler := jsonschema.NewCompiler()
 	compiler.UseLoader(jsonschema.SchemeURLLoader{})
 	schemaDecoder := json.NewDecoder(bytes.NewReader(schemaDocument))
@@ -485,10 +507,14 @@ func compileJSONSchema(schemaDocument json.RawMessage) (*jsonschema.Schema, erro
 		return nil, err
 	}
 	schema, err := compiler.Compile(schemaResourceURL)
-	if err != nil {
-		return nil, err
+
+	compiledSchemaCache.Lock()
+	if len(compiledSchemaCache.items) >= maxCompiledSchemas {
+		clear(compiledSchemaCache.items)
 	}
-	return schema, nil
+	compiledSchemaCache.items[key] = compiledSchemaEntry{schema: schema, err: err}
+	compiledSchemaCache.Unlock()
+	return schema, err
 }
 
 func ensureJSONEnd(decoder *json.Decoder) error {

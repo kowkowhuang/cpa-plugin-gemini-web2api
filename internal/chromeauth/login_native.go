@@ -75,6 +75,8 @@ type IsolatedLoginResult struct {
 	FingerprintPath    string
 	FingerprintReused  bool
 	FingerprintApplied bool
+	ProfileDir         string
+	ProfileReused      bool
 }
 
 // FindLocalChromeBinary locates an installed Chrome / Chromium / Edge / Brave executable on the host.

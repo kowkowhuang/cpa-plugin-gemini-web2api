@@ -212,7 +212,6 @@ func SaveTemporaryModel(accountID, name string) {
 		return
 	}
 	modelNames.Lock()
-	defer modelNames.Unlock()
 	if modelNames.renames == nil {
 		modelNames.renames = make(map[string]ModelRename)
 	}
@@ -221,12 +220,19 @@ func SaveTemporaryModel(accountID, name string) {
 	}
 	current := modelNames.catalogs[accountID]
 	if current.TemporaryModel == name {
+		modelNames.Unlock()
 		return
 	}
 	current.TemporaryModel = name
 	modelNames.catalogs[accountID] = current
-	if modelNames.store != nil {
-		if err := modelNames.store.SaveModelNames(accountID, current, modelNames.renames); err != nil {
+	store := modelNames.store
+	var renamesSnap map[string]ModelRename
+	if store != nil {
+		renamesSnap = maps.Clone(modelNames.renames)
+	}
+	modelNames.Unlock()
+	if store != nil {
+		if err := store.SaveModelNames(accountID, current, renamesSnap); err != nil {
 			logging.Warn(accountID, "保存模型目录与改名记录失败", "错误", err)
 		}
 	}
@@ -247,7 +253,6 @@ func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 		ids[id] = true
 	}
 	modelNames.Lock()
-	defer modelNames.Unlock()
 	if modelNames.renames == nil {
 		modelNames.renames = make(map[string]ModelRename)
 	}
@@ -262,8 +267,14 @@ func observeCatalog(accountID, tier string, catalog ModelCatalog) {
 	}
 	modelNames.catalogs[accountID] = current
 	rebuildGroups()
-	if modelNames.store != nil {
-		if err := modelNames.store.SaveModelNames(accountID, current, modelNames.renames); err != nil {
+	store := modelNames.store
+	var renamesSnap map[string]ModelRename
+	if store != nil {
+		renamesSnap = maps.Clone(modelNames.renames)
+	}
+	modelNames.Unlock()
+	if store != nil {
+		if err := store.SaveModelNames(accountID, current, renamesSnap); err != nil {
 			logging.Warn(accountID, "保存模型目录与改名记录失败", "错误", err)
 		}
 	}

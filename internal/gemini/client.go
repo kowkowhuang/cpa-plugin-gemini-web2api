@@ -41,8 +41,9 @@ type Client struct {
 	accountID   string
 	language    string
 	// chrome 是账号绑定的 Chrome 构建
-	chrome      *chromeBuild
-	clientID    string
+	chrome        *chromeBuild
+	clientProfile string
+	clientID      string
 	saveHistory bool
 	// guest 表示未登录的访客会话
 	guest bool
@@ -85,6 +86,9 @@ type Client struct {
 	cookieVersion atomic.Uint64
 	// telemetry 管理页面统计上报与界面事件会话状态
 	telemetry *telemetryState
+	// resident 为可选的常驻模拟客户端会话（独立 BrowserContext + waa-pa 实时签发 + 原生浏览器传输）
+	residentMu sync.RWMutex
+	resident   ResidentRuntime
 }
 
 // ChromeVersion 返回客户端生命周期内绑定的 Chrome 主版本
@@ -194,7 +198,12 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 		language = defaultLanguage
 	}
 	concurrency := max(source.Concurrency, 1)
-	chrome, err := chromeBuildFor(source.Chrome)
+	profile := NormalizeClientProfile(source.ClientProfile)
+	chromeMajor := source.Chrome
+	if profile == ClientProfileDesktop {
+		chromeMajor = desktopChromiumMajor
+	}
+	chrome, err := chromeBuildFor(chromeMajor)
 	if err != nil {
 		return nil, err
 	}
@@ -211,12 +220,13 @@ func NewClient(source AccountSource, proxyURL string, saveHistory bool) (*Client
 		return nil, err
 	}
 	client := &Client{
-		httpClient:  httpClient,
-		mediaClient: mediaClient,
-		accountID:   source.ID,
-		language:    language,
-		chrome:      chrome,
-		clientID:    clientID,
+		httpClient:    httpClient,
+		mediaClient:   mediaClient,
+		accountID:     source.ID,
+		language:      language,
+		chrome:        chrome,
+		clientProfile: profile,
+		clientID:      clientID,
 		saveHistory: saveHistory,
 		requestSlot: semaphore.NewWeighted(int64(concurrency)),
 		yieldSlot:   semaphore.NewWeighted(1),
@@ -469,8 +479,45 @@ func (c *Client) init(ctx context.Context, allowRefresh bool) error {
 	c.timer.origin = time.Now()
 	c.timer.last = 0
 	c.timer.mu.Unlock()
+	c.prewarmGenerationHost()
 	c.emitPageLoadTelemetry(bootstrap, navStarted, time.Since(navStarted))
 	return nil
+}
+
+// prewarmGenerationHost 在真实网络传输层异步预热 geminiweb-pa.clients6.google.com 的 HTTP/2 TLS 连接，避免首次生成承担冷建连耗时
+func (c *Client) prewarmGenerationHost() {
+	cc, ok := c.httpClient.(*chromeClient)
+	if !ok || cc == nil {
+		return
+	}
+	if _, realTransport := cc.client.Transport.(*chromeTransport); !realTransport {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodOptions, channelURL, nil)
+		if err != nil {
+			return
+		}
+		c.applyChromeHeaders(req, true)
+		req.Header.Set("accept", "*/*")
+		req.Header.Set("origin", geminiOrigin)
+		req.Header.Set("referer", geminiOrigin+"/")
+		req.Header.Set("access-control-request-method", http.MethodPost)
+		req.Header.Set("access-control-request-headers", "content-type")
+		req.Header.Set("sec-fetch-mode", "cors")
+		req.Header.Set("sec-fetch-site", "same-site")
+		req.Header.Set("sec-fetch-dest", "empty")
+		req.Header.Set("priority", "u=1, i")
+		req.Header[http.PHeaderOrderKey] = pseudoHeaderOrder
+		resp, err := cc.DoNoCookie(req)
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		resp.Body.Close()
+	}()
 }
 
 // Stream 执行一次生成并只输出规范事件，Deep Research 按官网计划、确认与报告流程执行
@@ -525,8 +572,9 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	request.Files = append([]FileData(nil), request.Files...)
 	if utf8.RuneCountInString(request.Prompt) > MaxPromptLength {
-		request.Files = append(request.Files, FileData{Data: []byte(request.Prompt), FileName: "message.txt", MimeType: "text/plain"})
-		request.Prompt = LongPromptInstruction
+		inlinePrompt, chunks := SplitLongPrompt(request.Prompt, "", len(request.Files), "message")
+		request.Files = append(request.Files, chunks...)
+		request.Prompt = inlinePrompt
 	}
 	if c.guest && len(request.Files) > 0 {
 		return ErrGuestAttachments
@@ -635,10 +683,6 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if err != nil {
 		return err
 	}
-	contextID, err := newContextID()
-	if err != nil {
-		return err
-	}
 	previousMode := request.Conversation.Snapshot().ModelMode
 	if previousMode == 0 {
 		previousMode = selectedModelMode(bootstrap.Catalog, bootstrap.Preferences)
@@ -651,7 +695,34 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	if request.CustomAppID != "" {
 		payloadReq.Prompt = inputPrompt
 	}
-	inner := buildGeneratePayload(payloadReq, bootstrap.Language, bootstrap.Preferences, streamRequestID, contextID, temporaryChat, model.Mode != previousMode)
+	src := c.requestSource()
+	var bgResponse, bgSalt string
+	if res := c.Resident(); res != nil && !c.guest {
+		convSnap := ConversationSnapshot{}
+		if request.Conversation != nil {
+			convSnap = request.Conversation.Snapshot()
+		}
+		// 官网 yFc + _.fxe：processSession 模式下 inner[0][0] 仅在 researchConfirm 或 CustomAppID 时携带正文，其余为空串；
+		// qh = sha256(promptText + salt) 必须与 inner[0][0] 严格一致，且非分支续聊（!request.Branch）时 prqid/prsid 必须置空。
+		bgPrompt := ""
+		if payloadReq.researchConfirm || payloadReq.CustomAppID != "" {
+			bgPrompt = inputPrompt
+		}
+		bgPRQID, bgPRSID := "", ""
+		if request.Branch && convSnap.CID != "" {
+			bgPRQID, bgPRSID = convSnap.RID, convSnap.RCID
+		}
+		bgCtx, bgCancel := context.WithTimeout(ctx, 15*time.Second)
+		tok, bgErr := res.SignBotGuard(bgCtx, bgPrompt, convSnap.CID, bgPRQID, bgPRSID)
+		bgCancel()
+		if bgErr == nil && tok.Response != "" && tok.Salt != "" {
+			bgResponse, bgSalt = tok.Response, tok.Salt
+		} else if bgErr != nil && ctx.Err() == nil {
+			logging.Debug(c.accountID, "常驻运行时 BotGuard 签发跳过，回退无令牌模式", "原因", bgErr)
+		}
+	}
+	// 官网 _.fxe 要求 botguardResponse（inner[3]）与 botguardSalt（inner[4]）严格成对出现
+	inner := buildGeneratePayloadWithBotGuard(payloadReq, bootstrap.Language, bootstrap.Preferences, streamRequestID, bgResponse, bgSalt, temporaryChat, model.Mode != previousMode, src)
 	streamCtx, stopWatch := watchStreamIdle(ctx)
 	defer stopWatch()
 	chatMode := any(0)
@@ -662,9 +733,10 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		chatMode = nil
 	}
 	tier, enterprise := c.headerTier(bootstrap)
-	modelHeader := buildAccountModelHeader(c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
+	modelHeader := buildAccountModelHeaderWithSource(src, c.features(), model, bootstrap.Language, chatMode, tier, enterprise, request.ThinkingLevel, c.clientID, bootstrap.BL, c.pageTiming())
 
 	emittedTool := false
+	delegated := false
 	toolCalled := func() bool {
 		return emittedTool || request.LocalToolCalled != nil && request.LocalToolCalled()
 	}
@@ -683,6 +755,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 				retryReq.Files[i].FileID = ""
 			}
 		}
+		delegated = true
 		return true, c.stream(ctx, retryReq, emit, allowRefresh)
 	}
 
@@ -694,6 +767,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 			return retryErr
 		}
 		if allowRefresh && !toolCalled() && renewable(err) && c.refresh != nil {
+			delegated = true
 			return c.restream(ctx, version, request, emit)
 		}
 		var protocolErr *ProtocolError
@@ -715,20 +789,32 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	var taskTermsDone chan struct{}
 	if taskTerms {
 		taskTermsDone = make(chan struct{})
+		defer func() {
+			if taskTermsDone != nil {
+				stopWatch()
+				<-taskTermsDone
+			}
+		}()
 	}
 	go func() {
 		if taskTermsDone != nil {
 			defer close(taskTermsDone)
 		}
+		// 对齐官网 WebChannel 顺序：先发 ofs=0（会话配置与 BotGuard），待服务端 200 ACK 后再发 ofs=1（用户输入），
+		// 避免单次 count=2 合并包在后端初始化竞争时偶发丢失 req1 导致流停在 488 字节仅收 noop 心跳。
 		err := session.send(streamCtx,
-			[]any{[]any{[]any{1, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
-			[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{inputPrompt}}},
+			[]any{[]any{[]any{src, model.Hash, bootstrap.Language, streamRequestID}, 0, nil, nil, nil, nil, nil, []any{nil, nil, nil, nil, []any{inner, nil, nil, 1}}}},
 		)
+		if err == nil {
+			err = session.send(streamCtx,
+				[]any{nil, []any{1, nil, nil, nil, nil, nil, nil, nil, []any{inputPrompt}}},
+			)
+		}
 		if err == nil {
 			c.emitTurnSendTelemetry(bootstrap, model, sendAt)
 		}
 		if err == nil && taskTerms {
-			err = c.acceptTaskTerms(ctx, bootstrap, model, request.ThinkingLevel)
+			err = c.acceptTaskTerms(streamCtx, bootstrap, model, request.ThinkingLevel)
 		}
 		if err != nil {
 			stopPoll(err)
@@ -741,6 +827,9 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	decoder := NewFrameDecoder()
 	if request.OnSession != nil {
 		defer func() {
+			if delegated {
+				return
+			}
 			snapshot := decodeState.Snapshot()
 			if decoder.lost.CID != "" {
 				snapshot = decoder.lost
@@ -831,18 +920,25 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 		go c.cancelGeneration(session, bootstrap, snapshot.CID, snapshot.RID, decoder.metadata.ControlToken, model, request.ThinkingLevel)
 		return ctx.Err()
 	}
-	go session.close()
 	if request.researchPlan != nil {
 		*request.researchPlan = decoder.researchConfirm
 	}
-	if err == nil && decoder.background && !request.researchConfirm {
-	if err == nil && decoder.background && !request.researchConfirm {
-		err = c.awaitTurn(ctx, decodeState, nil, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
-	}
-	}
+	longBackground := model.Feature == FeatureVideo || model.Feature == FeatureDeepResearch || model.Feature == FeatureTask || request.researchPlan != nil
+	willRecoverInterrupted := false
 	if snapshot := decodeState.Snapshot(); streamInterrupted(err) && !temporaryChat && !c.guest && !request.researchConfirm && snapshot.CID != "" && snapshot.RID != next.RID {
+		willRecoverInterrupted = true
+	}
+	// 流中断且准备进入 hNvQHb 恢复时，严禁提前发送 session.close()（channelEndMessage + terminate），防止误杀仍在后台生成的轮次
+	if !willRecoverInterrupted {
+		go session.close()
+	}
+	if err == nil && decoder.background && !request.researchConfirm {
+		err = c.awaitTurn(ctx, decodeState, nil, model, request.ThinkingLevel, longBackground, pollProgress, request.researchPlan, guard.Emit)
+	}
+	if willRecoverInterrupted {
 		trace.Stage("生成流中断，读取会话取回回答", "原因", err)
-		recovered := c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, pollProgress, request.researchPlan, guard.Emit)
+		recovered := c.awaitTurn(ctx, decodeState, decoder, model, request.ThinkingLevel, longBackground, pollProgress, request.researchPlan, guard.Emit)
+		go session.terminate()
 		var decodedErr *turnDecodedError
 		switch {
 		case recovered == nil || ctx.Err() != nil:
@@ -868,6 +964,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 			}
 		}
 		if allowRefresh && !guard.Emitted() && !toolCalled() && renewable(err) && c.refresh != nil {
+			delegated = true
 			return c.restream(ctx, version, request, emit)
 		}
 		return err
@@ -882,6 +979,7 @@ func (c *Client) stream(ctx context.Context, request GenerateRequest, emit func(
 	}
 	if taskTermsDone != nil {
 		<-taskTermsDone
+		taskTermsDone = nil
 	}
 	c.emitTurnCompleteTelemetry(bootstrap, model)
 	return nil
@@ -1039,7 +1137,7 @@ func (c *Client) ResolveModel(id string) (Model, error) {
 }
 
 func (c *Client) fetchModelCatalog(ctx context.Context, bootstrap Bootstrap, reqID int64) (ModelCatalog, AccountTier, error) {
-	request := batchRequest{rpcID: "otAQ7b", payload: "[1]", sourcePath: "/app", language: catalogLanguage, extension: "[]", reqID: reqID}
+	request := batchRequest{rpcID: "otAQ7b", payload: fmt.Sprintf("[%d]", c.requestSource()), sourcePath: "/app", language: catalogLanguage, extension: "[]", reqID: reqID}
 	payload, err := c.batchExecute(ctx, bootstrap, request)
 	if err != nil {
 		return ModelCatalog{}, AccountTier{}, err
@@ -1161,23 +1259,31 @@ func (c *Client) updateCatalog(catalog ModelCatalog) {
 	c.ObserveCatalog()
 }
 
-// acceptTerms 按官网前端在账号状态不可用时的流程同意服务条款：F6qrid 读取条款版本，读取失败时与页面一样按版本 0；UVb0T 发送条款版本、界面语言与首页 thykhd 令牌，mode 为目录默认模型的 mode
+// acceptTerms 按官网前端在账号状态不可用时的流程同意服务条款：F6qrid 读取条款版本，读取失败时与页面一样按版本 0；UVb0T 发送条款版本、界面语言与首页 thykhd 令牌，桌面端同时携带条款类别 13
 func (c *Client) acceptTerms(ctx context.Context, bootstrap Bootstrap, mode int) error {
 	version := 0
-	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "F6qrid", payload: "[]", sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: mode})
+	versionQuery := "[]"
+	if c.isDesktop() {
+		versionQuery = fmt.Sprintf("[null,%d]", desktopTermsCategory)
+	}
+	payload, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "F6qrid", payload: versionQuery, sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: mode})
 	if err != nil {
 		logging.Warn(c.accountID, "读取服务条款版本失败，按版本 0 同意", "原因", err)
 	} else {
 		version, _ = intAt(payload, 0)
 	}
-	request, err := json.Marshal([]any{version, bootstrap.Language, bootstrap.TermsToken})
+	acceptArgs := []any{version, bootstrap.Language, bootstrap.TermsToken}
+	if c.isDesktop() {
+		acceptArgs = []any{version, bootstrap.Language, bootstrap.TermsToken, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, desktopTermsCategory}
+	}
+	request, err := json.Marshal(acceptArgs)
 	if err != nil {
 		return err
 	}
 	if _, err := c.batchExecute(ctx, bootstrap, batchRequest{rpcID: "UVb0T", payload: string(request), sourcePath: "/app", language: bootstrap.Language, extension: "[0]", mode: mode}); err != nil {
 		return err
 	}
-	logging.Info(c.accountID, "已同意服务条款", "版本", version)
+	logging.Info(c.accountID, "已同意服务条款", "版本", version, "身份", c.ClientProfile())
 	return nil
 }
 
@@ -1282,9 +1388,10 @@ func (c *Client) postBatch(ctx context.Context, bootstrap Bootstrap, call batchR
 	}
 	req.URL.RawQuery = c.batchQueryWithID(bootstrap, rpcID, call.sourcePath, call.language, call.reqID)
 	c.applyXHRHeaders(req)
-	header := buildGenericHeader(c.features(), call.language, c.clientID, bootstrap.BL, call.mode, call.variant, call.level)
+	src := c.requestSource()
+	header := buildGenericHeaderWithSource(src, c.features(), call.language, c.clientID, bootstrap.BL, call.mode, call.variant, call.level)
 	if call.conversation {
-		header = buildConversationHeader(c.features(), call.language, c.clientID, bootstrap.BL, call.temporaryChat, call.mode, call.variant, call.level)
+		header = buildConversationHeaderWithSource(src, c.features(), call.language, c.clientID, bootstrap.BL, call.temporaryChat, call.mode, call.variant, call.level)
 	}
 	req.Header.Set("x-goog-ext-525001261-jspb", header)
 	req.Header.Set("x-goog-ext-73010989-jspb", call.extension)
